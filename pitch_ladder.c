@@ -99,9 +99,11 @@ typedef struct {
 
 /* Projection presets: camera model x live-view aspect ratio.
  *
- * The 16:9 entries are the same vertical FOV presets as DJI's Flight Path Vector. A 4:3 view
- * uses the full sensor height at the same horizontal FOV: in a rectilinear camera the vertical
- * tangent grows by 4/3, so tan(v43/2) = 4/3 * tan(v169/2). The horizontal FOV is unchanged. */
+ * The O4 and O4 Pro live-view 16:9 values are the 117.6-degree diagonal camera FOV
+ * (110.4 x 78.0 degrees); the O4 Pro's 155-degree diagonal is only its Ultra Wide
+ * recording mode, not the live view the goggles draw. A 4:3 view uses the full sensor
+ * height at the same horizontal FOV: in a rectilinear camera the vertical tangent
+ * grows by 4/3, so tan(v43/2) = 4/3 * tan(v169/2). The horizontal FOV is unchanged. */
 enum { CAM_O4 = 0, CAM_O4_PRO = 1, CAM_COUNT = 2 };
 enum { ASPECT_16_9 = 0, ASPECT_4_3 = 1, ASPECT_COUNT = 2 };
 enum { PROJ_O4_169 = 0, PROJ_O4_43, PROJ_O4P_169, PROJ_O4P_43, PROJ_FALLBACK, PROJ_COUNT };
@@ -115,8 +117,8 @@ typedef struct {
 static const projection PROJECTIONS[PROJ_COUNT] = {
     [PROJ_O4_169]  = { "O4", "16:9",      110.4f,  78.0f },
     [PROJ_O4_43]   = { "O4", "4:3",       110.4f,  94.4f },
-    [PROJ_O4P_169] = { "O4 Pro", "16:9",  151.5f, 131.3f },
-    [PROJ_O4P_43]  = { "O4 Pro", "4:3",   151.5f, 142.5f },
+    [PROJ_O4P_169] = { "O4 Pro", "16:9",  110.4f,  78.0f },
+    [PROJ_O4P_43]  = { "O4 Pro", "4:3",   110.4f,  94.4f },
     [PROJ_FALLBACK] = { "O4", "16:9",     110.4f,  78.0f },   /* unknown camera/aspect */
 };
 static const int PROJ_TABLE[CAM_COUNT][ASPECT_COUNT] = {
@@ -1966,7 +1968,7 @@ static void scalar_push(scalar_track *tr, float v, uint64_t t_us) {
     s->v0 = s->v1;
     s->t1 = t_us;
     s->v1 = v;
-    if (s->t1 - s->t0 > 500000u) {       /* a long gap: snap instead of sweeping */
+    if (s->t1 - s->t0 > 1500000u) {      /* a long gap: snap instead of sweeping */
         s->t0 = s->t1;
         s->v0 = s->v1;
     }
@@ -2030,6 +2032,78 @@ static float scalar_at(scalar_track *tr, uint64_t period_us, uint64_t t_us) {
     scalar_smooth view = tr->sm;
     scalar_smooth_step(tr->wrap, &view, v, t_us);
     return view.v;
+}
+
+/* Altitude comes from an OSD element that Betaflight redraws only about twice a second
+ * (each OSD frame draws one element), so a 10 m/s climb arrives as 5 m steps every 0.5 s.
+ * Delayed linear interpolation cannot bridge that without snapping or jumping whenever the
+ * OSD element's redraw interval jitters. Keep a filtered vertical speed instead: predict
+ * altitude from the last sample by integrating that speed, and blend the prediction error
+ * out smoothly over the next couple of tenths of a second when a new altitude arrives. */
+#define ALT_VEL_TAU_S     0.25f   /* vertical-speed estimate time constant */
+#define ALT_CORR_TAU_S    0.20f   /* prediction-error correction time constant */
+#define ALT_MAX_EXTRAP_S  1.0f    /* stop integrating after this long without an update */
+#define ALT_MAX_SPEED     100.f   /* m/s: reject a corrupt jump in the readout */
+
+typedef struct {
+    int valid;
+    int samples;
+    uint64_t t_us;
+    float v;                      /* altitude at the last sample, metres */
+    float vz;                     /* filtered vertical speed, m/s */
+    float err;                    /* prediction error at the last sample, metres */
+} alt_track;
+
+static void alt_reset(alt_track *a) {
+    memset(a, 0, sizeof *a);
+}
+
+static void alt_push(alt_track *a, float v, uint64_t t_us) {
+    if (!a->valid) {
+        a->valid = 1;
+        a->samples = 1;
+        a->t_us = t_us;
+        a->v = v;
+        a->vz = 0.f;
+        a->err = 0.f;
+        return;
+    }
+    if (t_us <= a->t_us) return;
+    const float dt = (float)(t_us - a->t_us) / 1000000.f;
+    if (dt > 2.0f) {               /* a long gap: restart at the new sample */
+        a->samples = 1;
+        a->t_us = t_us;
+        a->v = v;
+        a->vz = 0.f;
+        a->err = 0.f;
+        return;
+    }
+    const float age = dt < ALT_MAX_EXTRAP_S ? dt : ALT_MAX_EXTRAP_S;
+    const float pred = a->v + a->vz * age + a->err * expf(-dt / ALT_CORR_TAU_S);
+    float vmeas = (v - a->v) / dt;
+    if (vmeas > ALT_MAX_SPEED) vmeas = ALT_MAX_SPEED;
+    if (vmeas < -ALT_MAX_SPEED) vmeas = -ALT_MAX_SPEED;
+    if (a->samples == 1) {
+        a->vz = vmeas;
+    } else {
+        const float av = dt / (dt + ALT_VEL_TAU_S);
+        a->vz += (vmeas - a->vz) * av;
+    }
+    if (a->vz > ALT_MAX_SPEED) a->vz = ALT_MAX_SPEED;
+    if (a->vz < -ALT_MAX_SPEED) a->vz = -ALT_MAX_SPEED;
+    a->samples++;
+    a->t_us = t_us;
+    a->v = v;
+    /* Keep the rendered value continuous at the update instant: the old prediction was
+     * `pred`; start from v + err and let err decay to zero while v integrates a->vz. */
+    a->err = pred - v;
+}
+
+static float alt_at(const alt_track *a, uint64_t t_us) {
+    if (!a->valid) return 0.f;
+    float age = t_us >= a->t_us ? (float)(t_us - a->t_us) / 1000000.f : 0.f;
+    const float age_pred = age < ALT_MAX_EXTRAP_S ? age : ALT_MAX_EXTRAP_S;
+    return a->v + a->vz * age_pred + a->err * expf(-age / ALT_CORR_TAU_S);
 }
 
 
@@ -2160,6 +2234,7 @@ static attitude_interp g_ai;
 static attitude_smooth g_as;
 enum { TAPE_SPEED = 0, TAPE_ALT = 1, TAPE_HDG = 2, TAPE_COUNT = 3 };
 static scalar_track g_tt[TAPE_COUNT];
+static alt_track g_at;
 static volatile int g_feed_ok;
 static volatile uint64_t g_panel_us = 16667u;
 static volatile unsigned long g_render_count;
@@ -2169,26 +2244,29 @@ static void tape_state_init(void) {
     memset(&g_ai, 0, sizeof g_ai);
     memset(&g_as, 0, sizeof g_as);
     memset(g_tt, 0, sizeof g_tt);
+    alt_reset(&g_at);
     g_tt[TAPE_HDG].wrap = 360.f;
     pthread_mutex_unlock(&g_ai_mu);
 }
 
 static void tape_push_shared(int idx, float v, uint64_t t_us) {
     pthread_mutex_lock(&g_ai_mu);
-    scalar_push(&g_tt[idx], v, t_us);
+    if (idx == TAPE_ALT) alt_push(&g_at, v, t_us);
+    else scalar_push(&g_tt[idx], v, t_us);
     pthread_mutex_unlock(&g_ai_mu);
 }
 
 static void tape_reset_shared(int idx) {
     pthread_mutex_lock(&g_ai_mu);
-    scalar_reset(&g_tt[idx]);
+    if (idx == TAPE_ALT) alt_reset(&g_at);
+    else scalar_reset(&g_tt[idx]);
     pthread_mutex_unlock(&g_ai_mu);
 }
 
 static void tape_clock_shared(uint64_t period_us, uint64_t t_us) {
     pthread_mutex_lock(&g_ai_mu);
     for (int i = 0; i < TAPE_COUNT; i++)
-        if (g_tt[i].in.valid) scalar_clock(&g_tt[i], period_us, t_us);
+        if (i != TAPE_ALT && g_tt[i].in.valid) scalar_clock(&g_tt[i], period_us, t_us);
     pthread_mutex_unlock(&g_ai_mu);
 }
 
@@ -2215,8 +2293,7 @@ static void tape_at_shared(uint64_t period_us, uint64_t t_us, tape_view *tv) {
         tv->alt_ok = 1;
         tv->alt_dec = adec;
         tv->alt_unit = au;
-        tv->alt = g_tt[TAPE_ALT].in.valid ? scalar_at(&g_tt[TAPE_ALT], period_us, t_us)
-                                         : (float)ad100 / 100.f;
+        tv->alt = g_at.valid ? alt_at(&g_at, t_us) : (float)ad100 / 100.f;
     }
     if (hv) {
         tv->hdg_ok = 1;

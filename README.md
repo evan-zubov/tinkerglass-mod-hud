@@ -58,15 +58,16 @@ mods avoids colliding with the built-in `pitch_ladder` mod).
   |---|---|---|---|
   | O4 | 16:9 | 110.4° | 78.0° |
   | O4 | 4:3 | 110.4° | 94.4° |
-  | O4 Pro | 16:9 | 151.5° | 131.3° |
-  | O4 Pro | 4:3 | 151.5° | 142.5° |
+  | O4 Pro | 16:9 | 110.4° | 78.0° |
+  | O4 Pro | 4:3 | 110.4° | 94.4° |
   | fallback (unknown camera/aspect) | 16:9 | 110.4° | 78.0° |
 
-  The 16:9 values are the Flight Path Vector presets. A 4:3 frame uses the full sensor height
-  at the same horizontal FOV, so `tan(v43/2) = 4/3 · tan(v169/2)`. For an unknown camera the
-  O4 row is used; an unknown aspect assumes 16:9; if both are unknown the fallback is O4 16:9.
-  The selection is live: switching Aspect Ratio in DJI's camera settings updates the ladder
-  within half a second.
+  The 16:9 values are the live-view Standard FOV (117.6° diagonal) shared by the O4 and
+  O4 Pro; the O4 Pro's 155° diagonal is only its Ultra Wide recording mode, not the live
+  view the goggles draw. A 4:3 frame uses the full sensor height at the same horizontal FOV,
+  so `tan(v43/2) = 4/3 · tan(v169/2)`. For an unknown camera the O4 row is used; an unknown
+  aspect assumes 16:9; if both are unknown the fallback is O4 16:9. The selection is live:
+  switching Aspect Ratio in DJI's camera settings updates the ladder within half a second.
 - Degree labels use the goggles' own OSD font through Embedded Wizard, falling back to
   built-in seven-segment vector digits. Colour matching with the flight controller's OSD is
   intentionally not coupled to other mods for now.
@@ -76,11 +77,13 @@ head-IMU samples) and then filtered with a One Euro filter (`min_cutoff = 0.6` H
 `beta = 0.02` Hz per deg/s of angular rate, `d_cutoff = 1.0` Hz on the speed estimate) so
 noise is suppressed at rest while fast maneuvers pass with little lag. The filter runs on a
 fixed tick grid at the panel's actual refresh rate, read from `/proc/display/timing` (59.94 Hz
-or 100.08 Hz, 60 Hz fallback). The airspeed, altitude and heading tapes get the same linear
+or 100.08 Hz, 60 Hz fallback). The airspeed and heading tapes get the same linear
 interpolation between OSD updates and the same One Euro filter on the panel tick grid; heading
 uses shortest-arc differences across 360° so the tape and filter do not spin the long way
 round through north, and each tape resets/snaps on a unit change, a long gap, or when its OSD
-readout disappears and reappears.
+readout disappears and reappears. The altitude OSD element is redrawn only about twice a
+second, so the altitude tape keeps a filtered vertical speed, integrates it between OSD
+updates, and blends each prediction error out smoothly when a new altitude arrives.
 
 **Direct GFX1 presentation at panel refresh:** the HUD renders and pushes one straight-alpha
 960x1080 BGRA card to the display's GFX1 plane (below the stock UI's GFX0) once per panel
