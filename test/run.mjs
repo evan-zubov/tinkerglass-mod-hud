@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Build the production routines without Android headers or DJI libraries.
+import { readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+const src = readFileSync(join(root, "pitch_ladder.c"), "utf8").replaceAll("\r\n", "\n");
+function section(begin, end) {
+    const i = src.indexOf(begin), j = src.indexOf(end, i);
+    if (i < 0 || j < 0) throw Error("Missing section " + begin);
+    return src.slice(i, j);
+}
+const code = [
+    section("#define CARD_W", "#define CARD_X"),
+    section("#define STALE_US", "#define RETRY_MS"),
+    section("enum { SPEED_UNIT_KMH", "/* Smoothed tape"),
+    section("/* The message as dji_glasses", "/* Wake on new samples"),
+    section("#define OSD_FWD_MAX", "/* Prepare the event"),
+    section("#define ALT_VEL_TAU_S", "/* ---- direct GFX1"),
+    section("typedef struct __attribute__((packed)) {\n    uint8_t enable", "static pthread_mutex_t g_dir_mu"),
+    section("static int direct_alloc(", "/* dji_arhome's live"),
+    section("static void overlay_write(", "static void overlay_end(")
+].join("\n");
+const dir = mkdtempSync(join(tmpdir(), "tg-hud-"));
+try {
+    writeFileSync(join(dir, "hud.inc"), code);
+    const exe = join(dir, "test.exe");
+    execFileSync(process.env.CC || "gcc", ["-O2", "-std=gnu11", "-pthread", "-I", dir,
+        "-I", join(root, "gen"), "-I", resolve(process.argv[2] || "../tinkerglass", "device/sdk"),
+        join(root, "test", "hud.c"), "-lm", "-o", exe], { stdio: "inherit" });
+    for (let i = 0; i <= 6; ++i) execFileSync(exe, [String(i)], { stdio: "inherit" });
+    console.log("PASS: telemetry, source masking, altitude, overlay parity and GFX1 allocation/map failures");
+} finally {
+    rmSync(dir, { recursive: true, force: true });
+}

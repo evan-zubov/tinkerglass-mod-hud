@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#include <assert.h>
+#include <stdint.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "tg_popup.h"
+#include "tg_evan_zubov_hud_contract.h"
+
+#define TG_LOG(...) ((void)0)
+static uint64_t tick = 1000000;
+static uint64_t now_us(void) { return tick; }
+static int ion, g_hal_init_augmented;
+static void *g_hal_ion_dev = &ion;
+static struct { tg_popup_hdr *map; } g_ov;
+static uint64_t g_frame_prev_bits[TG_PITCH_LADDER_OVERLAY_H];
+#include "hud.inc"
+
+static int step, fail;
+static int allocate(void *ctx, void **mem, uint32_t size, uint32_t flags, uint32_t x, uint32_t y) {
+    if (++step == fail) return -1;
+    *mem = malloc(size);
+    return *mem ? 0 : -1;
+}
+static int map(void *mem, void **va) {
+    if (++step == fail) return -1;
+    *va = mem;
+    return 0;
+}
+
+static void send_row(int row, int col, const char *s) {
+    duss_ev *e = calloc(1, sizeof(*e) + 4 + strlen(s));
+    e->len = 4 + strlen(s);
+    e->data[0] = OSD_CMD_WRITE;
+    e->data[1] = row;
+    e->data[2] = col;
+    memcpy(e->data + 4, s, strlen(s));
+    osd_feed(e);
+    free(e);
+}
+
+static void test_osd(void) {
+    send_row(0, 0, "4.0\006");
+    send_row(1, 0, "\004 73");
+    send_row(2, 0, "\160 42\236");
+    send_row(3, 0, "\177-1.5\014");
+    send_row(4, 0, "\025 2.0");
+    send_row(5, 0, "\024-3.0");
+    send_row(6, 0, "\140359");
+    telemetry t = osd_snapshot();
+    assert(t.fields == 63 && t.batt == 88 && t.thr == 73 && t.hdg == 359);
+    assert(t.alt_d100 == -150 && t.alt_unit == ALT_UNIT_M && t.alt_dec == 1);
+    assert(t.speed == 42 && t.speed_unit == SPEED_UNIT_KMH && t.pitch == -2 && t.roll == -3);
+    send_row(2, 2, "50\235");
+    t = osd_snapshot();
+    assert(t.speed == 50 && t.speed_unit == SPEED_UNIT_MPH && t.hdg == 359);
+    uint8_t buf[] = {3,0,0,0,OSD_THR_LABEL,' ','7','3',OSD_SPEED_LABEL,'4','2',OSD_UNIT_KPH};
+    assert(!osd_filter_write(buf, sizeof buf));
+    g_presented = HUD_SPEED;
+    assert(!osd_filter_write(buf, sizeof buf)); /* no recent frame */
+    g_last_present_us = tick;
+    assert(osd_filter_write(buf, sizeof buf) && buf[4] == OSD_THR_LABEL && buf[8] == ' ');
+    tick += STALE_US + 1;
+    send_row(2, 2, "51");
+    assert(!(osd_snapshot().fields & HUD_ATT));
+    send_row(4, 0, "\025 2.0");
+    assert(!(osd_snapshot().fields & HUD_ATT));
+    send_row(5, 0, "\024-3.0");
+    assert(osd_snapshot().fields & HUD_ATT);
+    duss_ev *e = calloc(1, sizeof(*e) + 1);
+    e->len = 1;
+    e->data[0] = OSD_CMD_CLEAR;
+    osd_feed(e);
+    free(e);
+    assert(osd_snapshot().fields == 63);
+    tick += STALE_US + 1;
+    send_row(2, 0, "\160 12\236");
+    assert(osd_snapshot().fields == HUD_SPEED);
+    tick += OSD_STALE_US + 1;
+    assert(!osd_snapshot().fields);
+    send_row(1, 0, "\004 12");
+    assert(osd_snapshot().fields == HUD_THR);
+}
+
+static void test_overlay(void) {
+    size_t bytes = sizeof(tg_popup_hdr) + CARD_W * CARD_H * 4;
+    tg_popup_hdr *sdk = calloc(1, bytes), *h = g_ov.map = calloc(1, bytes);
+    sdk->w = h->w = CARD_W;
+    sdk->h = h->h = CARD_H;
+    uint32_t *px = calloc(CARD_W * CARD_H, 4);
+    for (int n = 0; n < 40; n++) {
+        if (n == 20) sdk->seq = h->seq = UINT32_MAX - 1;
+        if (n % 4 != 1) {
+            memset(px, 0, CARD_W * CARD_H * 4);
+            memset(g_frame_prev_bits, 0, sizeof g_frame_prev_bits);
+            for (int j = 0; j < 128 && n % 4 != 3; ++j) {
+                int x = j ? rand() % CARD_W : CARD_W - 1, y = j ? rand() % CARD_H : CARD_H - 1;
+                px[y * CARD_W + x] = ((uint32_t)rand() << 16) ^ (uint32_t)rand();
+                g_frame_prev_bits[y] |= 1ULL << (x / 16);
+            }
+        }
+        tg_popup_write_card(sdk, px, CARD_W, 0);
+        overlay_write(px);
+        assert(!memcmp(h, sdk, bytes));
+    }
+    free(h); free(sdk); free(px);
+}
+
+int main(int argc, char **argv) {
+    fail = atoi(argv[1]);
+    g_dir.mem_alloc = allocate;
+    g_dir.mem_map = map;
+    assert(direct_alloc() == (fail ? -1 : 0));
+    assert(direct_alloc() == (fail ? -1 : 0));
+    assert(step == (fail ? fail : 6));
+    if (fail) return 0;
+    for (int i = 0; i < DIRECT_BUFS; ++i) assert(g_dir.desc[i] && g_dir.va[i]);
+    test_osd();
+    test_overlay();
+    for (int sign = -1; sign <= 1; sign += 2) {
+        alt_track a = {0};
+        alt_push(&a, 100, 1000000);
+        alt_push(&a, 100 + sign * 5, 1500000);
+        assert(alt_at(&a, 1500000) == 100);
+        assert(fabsf(alt_at(&a, 4000000) - a.v) < 0.001f);
+    }
+    return 0;
+}

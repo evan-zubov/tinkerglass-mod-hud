@@ -15,11 +15,8 @@
  * moves the horizon up or down, roll turns it the other way, so it is level with the world. Yaw is
  * ignored.
  *
- * The ladder is rendered in a worker thread into a premultiplied BGRA frame and published
- * through core.display's overlay-card file (run/display/overlay, tg_popup.h), kept visible by
- * holding flock(LOCK_EX) on run/display/overlay.lock; core.display hides the card while DJI's
- * menus, panels or an app's own picture take the screen. The card is the picture only: the
- * buttons stay DJI's.
+ * Render straight-alpha BGRA into a reusable buffer. GFX1 blends it directly.
+ * The core.display fallback premultiplies changed pixels on publication.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -83,9 +80,16 @@ static int g_hide_sources = 1;          /* hide duplicated FC OSD sources from D
 enum { SPEED_UNIT_KMH = 0, SPEED_UNIT_MPH, SPEED_UNIT_MS, SPEED_UNIT_FTS, SPEED_UNIT_UNKNOWN };
 enum { ALT_UNIT_M = 0, ALT_UNIT_FT, ALT_UNIT_UNKNOWN };
 static volatile int g_mod_ready;        /* tg_mod_init ran in this process */
-static volatile int g_speed_valid, g_speed_val, g_speed_unit = SPEED_UNIT_UNKNOWN;
-static volatile int g_alt_valid, g_alt_d100, g_alt_dec, g_alt_unit = ALT_UNIT_UNKNOWN;
-static volatile int g_hdg_valid, g_hdg_val;
+static volatile int g_hud_visible;
+enum { HUD_ATT = 1, HUD_SPEED = 2, HUD_ALT = 4, HUD_HDG = 8, HUD_THR = 16, HUD_BATT = 32 };
+static uint64_t g_last_present_us;
+static int g_presented;  /* fields in the last successfully submitted picture */
+typedef struct {
+    int fields, speed, speed_unit, alt_d100, alt_dec, alt_unit, hdg, batt, thr;
+    float pitch, roll;
+    uint64_t at, pitch_at, roll_at;
+    uint32_t count;
+} telemetry;
 
 /* Smoothed tape values at one render instant, filled from the shared filter state. */
 typedef struct {
@@ -93,6 +97,7 @@ typedef struct {
     float speed;
     int alt_ok, alt_dec, alt_unit;
     float alt;
+    int alt_d100, batt, thr;
     int hdg_ok;
     float hdg;
 } tape_view;
@@ -186,6 +191,7 @@ typedef struct {
 
 /* Per-row 16-pixel-block occupancy of the current frame (sparse clear and ION copy). */
 #define ROW_BLOCKS ((CARD_W + 15) / 16)
+_Static_assert(ROW_BLOCKS <= 64, "HUD row mask overflow");
 static uint64_t g_row_bits[CARD_H];
 static uint8_t g_hud_cov[256];              /* coverage byte -> final alpha under g_alpha */
 
@@ -248,7 +254,7 @@ static inline void blend_pixel(uint32_t *p, unsigned sr, unsigned sg, unsigned s
     }
 }
 
-static inline void plot_premul(canvas *c, int x, int y, unsigned sr, unsigned sg, unsigned sb, unsigned as) {
+static inline void plot_pixel(canvas *c, int x, int y, unsigned sr, unsigned sg, unsigned sb, unsigned as) {
     if ((unsigned)x >= (unsigned)c->w || (unsigned)y >= (unsigned)c->h || as == 0) return;
     blend_pixel(&c->px[(size_t)y * (size_t)c->w + (size_t)x], sr, sg, sb, as);
     g_row_bits[y] |= 1ULL << (x >> 4);
@@ -279,7 +285,7 @@ static inline void plot(canvas *c, int x, int y, const ink *in, float cov) {
     unsigned as = (unsigned)(a * 255.f + 0.5f);
     if (as == 0) return;
     if (as > 255) as = 255;
-    plot_premul(c, x, y, in->r8, in->g8, in->b8, as);
+    plot_pixel(c, x, y, in->r8, in->g8, in->b8, as);
 }
 
 
@@ -662,7 +668,7 @@ static void text_draw(canvas *c, const frame *f, const char *text, float lx, flo
                 for (int i = 0; i < g->w; i++) {
                     unsigned a = row[i];
                     if (!a) continue;
-                    plot_premul(c, gx + i, py, hr, hg, hb, g_hud_cov[a]);
+                    plot_pixel(c, gx + i, py, hr, hg, hb, g_hud_cov[a]);
                 }
             }
         } else if (aligned) {
@@ -679,7 +685,7 @@ static void text_draw(canvas *c, const frame *f, const char *text, float lx, flo
                     unsigned a = row[i];
                     if (!a) continue;
                     const int px = packed ? xs[i] : (int)floorf(gx + (float)i * scale);
-                    plot_premul(c, px, py, hr, hg, hb, g_hud_cov[a]);
+                    plot_pixel(c, px, py, hr, hg, hb, g_hud_cov[a]);
                 }
             }
         } else {
@@ -691,7 +697,7 @@ static void text_draw(canvas *c, const frame *f, const char *text, float lx, flo
                     float py = baseline + (float)(g->oy + j) * scale;
                     float x, y;
                     project(f, px, py, &x, &y);
-                    plot_premul(c, (int)floorf(x), (int)floorf(y), hr, hg, hb, g_hud_cov[a]);
+                    plot_pixel(c, (int)floorf(x), (int)floorf(y), hr, hg, hb, g_hud_cov[a]);
                 }
             }
         }
@@ -755,7 +761,6 @@ static ink gauge_ink(int pct, int red_high) {
 static void gauge(canvas *c, float x, float y0, float y1, int pct, int red_high) {
     const float w = 11.f, th = 2.5f;
     frame id = { 0.f, 0.f, 0.f, 1.f };     /* screen-aligned text */
-    if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
     if (pct > 0) {
         /* The fill spans the whole frame and is drawn first; the frame goes over its edges, so
@@ -781,7 +786,8 @@ static void gauge(canvas *c, float x, float y0, float y1, int pct, int red_high)
         stroke(c, x + w * 0.5f, y, x + w * 0.5f + 5.f, y, th);
     }
     char text[8];
-    snprintf(text, sizeof text, "%d%%", pct);
+    if (pct < 0) strcpy(text, "---");
+    else snprintf(text, sizeof text, "%d%%", pct);
     const float lh = label_height();
     label(c, &id, text, x, y1 + (lh * 0.5f + 8.f), 13.f, lh);
 }
@@ -1172,7 +1178,7 @@ static void render(uint32_t *px, float pitch, float roll, int proj_idx, int angl
     int alt_unit = tv ? tv->alt_unit : ALT_UNIT_UNKNOWN;
     float alt = tv ? tv->alt : 0.f;
     alt_scale_for(alt_unit, &sc);
-    if (alt_ok) format_alt_value(tape_text, sizeof tape_text, (int32_t)lrintf(alt * 100.f), alt_dec);
+    if (alt_ok) format_alt_value(tape_text, sizeof tape_text, tv->alt_d100, alt_dec);
     vertical_tape(&c, 784.f, 838.f, 1, 0, alt_ok, alt, &sc,
                   alt_ok ? tape_text : "---", lh);
 
@@ -1266,11 +1272,57 @@ static int overlay_begin(void) {
     return 0;
 }
 
+/* Same one-writer seqlock and premultiplied pixels as tg_popup_write_card.
+ * Include the last published footprint to erase pixels that moved away. */
 static void overlay_write(const uint32_t *px) {
-    if (g_ov.map) tg_popup_write_card(g_ov.map, px, CARD_W, 0);
+    static uint64_t previous[CARD_H];
+    tg_popup_hdr *h = g_ov.map;
+    if (!h) return;
+    uint32_t seq = __atomic_load_n(&h->seq, __ATOMIC_RELAXED);
+    if (!seq) {
+        tg_popup_write_card(h, px, CARD_W, 0);
+        memcpy(previous, g_frame_prev_bits, sizeof previous);
+        return;
+    }
+    __atomic_store_n(&h->seq, seq + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    uint32_t *dst = tg_popup_pixels(h);
+    int x0 = CARD_W, y0 = CARD_H, x1 = 0, y1 = 0;
+    for (int y = 0; y < CARD_H; ++y) {
+        uint64_t bits = previous[y] | g_frame_prev_bits[y];
+        previous[y] = g_frame_prev_bits[y];
+        for (; bits; bits &= bits - 1) {
+            int start = __builtin_ctzll(bits) * 16;
+            for (int x = start; x < start + 16 && x < CARD_W; ++x) {
+                size_t i = (size_t)y * CARD_W + x;
+                uint32_t p = px[i], alpha = p >> 24;
+                if (!alpha) p = 0;
+                else if (alpha != 255) {
+                    uint32_t r = (((p >> 16) & 255) * alpha + 127) / 255;
+                    uint32_t g = (((p >> 8) & 255) * alpha + 127) / 255;
+                    uint32_t b = ((p & 255) * alpha + 127) / 255;
+                    p = (alpha << 24) | (r << 16) | (g << 8) | b;
+                }
+                if (dst[i] == p) continue;
+                dst[i] = p;
+                if (x < x0) x0 = x;
+                if (x >= x1) x1 = x + 1;
+                if (y < y0) y0 = y;
+                y1 = y + 1;
+            }
+        }
+    }
+    if (x1 > x0) {
+        h->dx0 = x0; h->dx1 = x1; h->dy0 = y0; h->dy1 = y1;
+        seq += 2;
+        if (!seq) seq = 2;
+    }
+    __atomic_store_n(&h->seq, seq, __ATOMIC_RELEASE);
 }
 
 static void overlay_end(void) {
+    __atomic_store_n(&g_presented, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_hud_visible, 0, __ATOMIC_RELAXED);
     if (g_ov.map) {
         munmap(g_ov.map, g_ov.len);
         g_ov.map = NULL;
@@ -1343,27 +1395,23 @@ typedef int (*dp_fn)(void *, duss_ev *, void *);
 
 static pthread_mutex_t g_osd_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t g_osd[OSD_ROWS][OSD_COLS];
-static uint64_t g_osd_us;              /* the last canvas message (the OSD is alive) */
-static uint32_t g_osd_count;
-static struct {
-    int valid;
-    float pitch, roll;                 /* degrees, aircraft-referenced, positive pitch nose-up */
-    uint64_t t_us;
-} g_att;
-static int g_batt_pct;                 /* pack voltage -> 2.5..4.2 V -> 0..100 % */
-static int g_thr_pct = -1;             /* the FC's throttle readout, -1 until it is seen */
-static uint64_t g_speed_missing_us, g_alt_missing_us, g_hdg_missing_us;
+/* Cache parsed rows. A delta stream can leave an unchanged field untouched
+ * until CLEAR. Age absent fields from their removal, and the entire canvas
+ * from the last WRITE. All reader-visible fields travel in one snapshot. */
+enum { ROW_PITCH = 64, ROW_ROLL = 128 };
+static telemetry g_rows[OSD_ROWS], g_latest;
+static uint64_t g_missing[6];
+static pthread_cond_t g_input_cv = PTHREAD_COND_INITIALIZER;
 static void *g_rc;                     /* DeviceRCgChannelValue (the sticks) */
 #define BATT_EMPTY 2.5f
 #define BATT_FULL 4.2f
 
 /* The throttle stick, in percent, from the same RC channel object DJI's own stick gauge uses. */
 static int rc_throttle(void) {
-    if (!g_rc) return 0;
+    if (!g_rc) return -1;
     int v = *(const int *)((const char *)g_rc + 0x30);   /* CH2 */
     return v < 0 ? 0 : v > 100 ? 100 : v;
 }
-static uint64_t g_att_missing_us;      /* when the readout was first missing (0: present) */
 static dp_fn g_real_dp;
 
 /* " 02.2" or "-10.1": the FC prints a signed decimal in five cells. */
@@ -1432,165 +1480,213 @@ static int alt_unit_from_symbol(uint8_t sym) {
 }
 
 /* g_osd_mu held: pull the values out of the canvas we just updated. */
-static void osd_parse(void) {
+static void parse_row(int row) {
+    telemetry result = {0};
     int have_pitch = 0, have_roll = 0;
     float p = 0.f, r = 0.f;
     int have_speed = 0, speed = 0, speed_unit = SPEED_UNIT_UNKNOWN;
     int have_alt = 0, alt_unit = ALT_UNIT_UNKNOWN, alt_dec = 0;
     float alt_val = 0.f;
     int have_hdg = 0, hdg = 0;
-    for (int row = 0; row < OSD_ROWS; row++) {
-        for (int col = 0; col + 1 < OSD_COLS; col++) {
-            uint8_t ch = g_osd[row][col];
-            if (ch == OSD_PITCH_LABEL && !have_pitch) {
-                if (osd_number(row, col + 1, &p) && p >= -90.f && p <= 90.f) have_pitch = 1;
-            } else if (ch == OSD_ROLL_LABEL && !have_roll) {
-                if (osd_number(row, col + 1, &r) && r >= -180.f && r <= 180.f) have_roll = 1;
-            } else if (ch == OSD_SPEED_LABEL && !have_speed) {
-                /* Betaflight: "%c%3d%c" -> SYM_SPEED, optional leading spaces, digits, unit glyph. */
-                int end = 0, dec = 0;
-                float v = 0.f;
-                if (osd_scan_number(row, col + 1, &end, &v, &dec) && v >= 0.f && v <= 999.f) {
-                    int uc = end;
-                    while (uc < OSD_COLS && g_osd[row][uc] == ' ') uc++;
-                    uint8_t unit = uc < OSD_COLS ? g_osd[row][uc] : 0;
-                    speed = (int)lrintf(v);
-                    speed_unit = speed_unit_from_symbol(unit);
-                    have_speed = 1;
-                }
-            } else if (ch == OSD_ALTITUDE_LABEL && !have_alt) {
-                /* Betaflight osdPrintFloat: SYM_ALTITUDE, optional '-', digits[.dec], unit glyph. */
-                int end = 0, dec = 0;
-                float v = 0.f;
-                if (osd_scan_number(row, col + 1, &end, &v, &dec) && v >= -10000.f && v <= 100000.f) {
-                    if (dec > 2) dec = 2;
-                    int uc = end;
-                    while (uc < OSD_COLS && g_osd[row][uc] == ' ') uc++;
-                    uint8_t unit = uc < OSD_COLS ? g_osd[row][uc] : 0;
-                    alt_val = v;
-                    alt_dec = dec;
-                    alt_unit = alt_unit_from_symbol(unit);
-                    have_alt = 1;
-                }
-            } else if (ch >= OSD_HEADING_ARROW_MIN && ch <= OSD_HEADING_ARROW_MAX && !have_hdg) {
-                /* Betaflight numeric heading: direction arrow (0x60..0x6F) + "%03d". */
-                if (col + 3 < OSD_COLS &&
-                    g_osd[row][col + 1] >= '0' && g_osd[row][col + 1] <= '9' &&
-                    g_osd[row][col + 2] >= '0' && g_osd[row][col + 2] <= '9' &&
-                    g_osd[row][col + 3] >= '0' && g_osd[row][col + 3] <= '9') {
-                    int v = (g_osd[row][col + 1] - '0') * 100 + (g_osd[row][col + 2] - '0') * 10 +
-                            (g_osd[row][col + 3] - '0');
-                    if (v >= 0 && v <= 359) { hdg = v; have_hdg = 1; }
-                }
+    for (int col = 0; col + 1 < OSD_COLS; col++) {
+        uint8_t ch = g_osd[row][col];
+        if (ch == OSD_PITCH_LABEL && !have_pitch) {
+            if (osd_number(row, col + 1, &p) && p >= -90.f && p <= 90.f) have_pitch = 1;
+        } else if (ch == OSD_ROLL_LABEL && !have_roll) {
+            if (osd_number(row, col + 1, &r) && r >= -180.f && r <= 180.f) have_roll = 1;
+        } else if (ch == OSD_SPEED_LABEL && !have_speed) {
+            /* Betaflight: "%c%3d%c" -> SYM_SPEED, optional leading spaces, digits, unit glyph. */
+            int end = 0, dec = 0;
+            float v = 0.f;
+            if (osd_scan_number(row, col + 1, &end, &v, &dec) && v >= 0.f && v <= 999.f) {
+                int uc = end;
+                while (uc < OSD_COLS && g_osd[row][uc] == ' ') uc++;
+                uint8_t unit = uc < OSD_COLS ? g_osd[row][uc] : 0;
+                speed = (int)lrintf(v);
+                speed_unit = speed_unit_from_symbol(unit);
+                have_speed = 1;
+            }
+        } else if (ch == OSD_ALTITUDE_LABEL && !have_alt) {
+            /* Betaflight osdPrintFloat: SYM_ALTITUDE, optional '-', digits[.dec], unit glyph. */
+            int end = 0, dec = 0;
+            float v = 0.f;
+            if (osd_scan_number(row, col + 1, &end, &v, &dec) && v >= -10000.f && v <= 100000.f) {
+                if (dec > 2) dec = 2;
+                int uc = end;
+                while (uc < OSD_COLS && g_osd[row][uc] == ' ') uc++;
+                uint8_t unit = uc < OSD_COLS ? g_osd[row][uc] : 0;
+                alt_val = v;
+                alt_dec = dec;
+                alt_unit = alt_unit_from_symbol(unit);
+                have_alt = 1;
+            }
+        } else if (ch >= OSD_HEADING_ARROW_MIN && ch <= OSD_HEADING_ARROW_MAX && !have_hdg) {
+            /* Betaflight numeric heading: direction arrow (0x60..0x6F) + "%03d". */
+            if (col + 3 < OSD_COLS &&
+                g_osd[row][col + 1] >= '0' && g_osd[row][col + 1] <= '9' &&
+                g_osd[row][col + 2] >= '0' && g_osd[row][col + 2] <= '9' &&
+                g_osd[row][col + 3] >= '0' && g_osd[row][col + 3] <= '9') {
+                int v = (g_osd[row][col + 1] - '0') * 100 + (g_osd[row][col + 2] - '0') * 10 +
+                        (g_osd[row][col + 3] - '0');
+                if (v >= 0 && v <= 359) { hdg = v; have_hdg = 1; }
             }
         }
     }
     /* the pack voltage: the number just before the 'V' unit glyph */
-    for (int row = 0; row < OSD_ROWS; row++) {
-        for (int col = 1; col < OSD_COLS; col++) {
-            if (g_osd[row][col] != 0x06) continue;
-            int e = col, b = col;
-            while (b > 0) {
-                uint8_t ch = g_osd[row][b - 1];
-                if ((ch >= '0' && ch <= '9') || ch == '.') b--;
-                else break;
-            }
-            char t[12];
-            int n = e - b;
-            if (n > 0 && n < (int)sizeof t) {
-                memcpy(t, &g_osd[row][b], (size_t)n);
-                t[n] = 0;
-                float v = strtof(t, NULL);
-                if (v >= 1.f && v <= 6.f) {
-                    int pct = (int)((v - BATT_EMPTY) / (BATT_FULL - BATT_EMPTY) * 100.f + 0.5f);
-                    g_batt_pct = pct < 0 ? 0 : pct > 100 ? 100 : pct;
-                }
+    for (int col = 1; col < OSD_COLS; col++) {
+        if (g_osd[row][col] != 0x06) continue;
+        int e = col, b = col;
+        while (b > 0) {
+            uint8_t ch = g_osd[row][b - 1];
+            if ((ch >= '0' && ch <= '9') || ch == '.') b--;
+            else break;
+        }
+        char t[12];
+        int n = e - b;
+        if (n > 0 && n < (int)sizeof t) {
+            memcpy(t, &g_osd[row][b], (size_t)n);
+            t[n] = 0;
+            float v = strtof(t, NULL);
+            if (v >= 1.f && v <= 6.f) {
+                int pct = (int)((v - BATT_EMPTY) / (BATT_FULL - BATT_EMPTY) * 100.f + 0.5f);
+                result.fields |= HUD_BATT;
+                result.batt = pct < 0 ? 0 : pct > 100 ? 100 : pct;
             }
         }
     }
     /* the throttle: its icon glyph followed by a right-aligned number */
-    for (int row = 0; row < OSD_ROWS; row++) {
-        for (int col = 0; col + 1 < OSD_COLS; col++) {
-            if (g_osd[row][col] != 0x04) continue;
-            char t[8];
-            int n = 0;
-            for (int i = 1; i < 6 && col + i < OSD_COLS && n < (int)sizeof t - 1; i++) {
-                uint8_t ch = g_osd[row][col + i];
-                if (ch != ' ' && (ch < '0' || ch > '9')) break;
-                t[n++] = (char)ch;
-            }
-            t[n] = 0;
-            char *end = t;
-            long v = strtol(t, &end, 10);
-            if (end != t && v >= 0 && v <= 100) g_thr_pct = (int)v;
+    for (int col = 0; col + 1 < OSD_COLS; col++) {
+        if (g_osd[row][col] != OSD_THR_LABEL) continue;
+        char t[8];
+        int n = 0;
+        for (int i = 1; i < 6 && col + i < OSD_COLS && n < (int)sizeof t - 1; i++) {
+            uint8_t ch = g_osd[row][col + i];
+            if (ch != ' ' && (ch < '0' || ch > '9')) break;
+            t[n++] = (char)ch;
+        }
+        t[n] = 0;
+        char *end = t;
+        long v = strtol(t, &end, 10);
+        if (end != t && v >= 0 && v <= 100) {
+            result.fields |= HUD_THR;
+            result.thr = (int)v;
         }
     }
-    uint64_t now = now_us();
-    if (have_pitch && have_roll) {
-        /* Betaflight prints pitch positive nose-down; keep the renderer's aircraft-referenced
-         * pitch positive nose-up, so a nose-up pitch puts the horizon lower in the picture. */
-        g_att.pitch = -p;
-        g_att.roll = r;
-        g_att.t_us = now;
-        g_att.valid = 1;
-        g_att_missing_us = 0;
-    } else if (g_att_missing_us) {
-        if (now - g_att_missing_us > 2000000u) g_att.valid = 0;
-    } else {
-        g_att_missing_us = now;        /* the OSD repaints empty the cells for a moment */
-    }
+    if (have_pitch) { result.fields |= ROW_PITCH; result.pitch = -p; }
+    if (have_roll) { result.fields |= ROW_ROLL; result.roll = r; }
     if (have_speed) {
-        __atomic_store_n(&g_speed_val, speed, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_speed_unit, speed_unit, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_speed_valid, 1, __ATOMIC_RELAXED);
-        g_speed_missing_us = 0;
-    } else if (g_speed_missing_us) {
-        if (now - g_speed_missing_us > 2000000u) __atomic_store_n(&g_speed_valid, 0, __ATOMIC_RELAXED);
-    } else {
-        g_speed_missing_us = now;
+        result.fields |= HUD_SPEED;
+        result.speed = speed;
+        result.speed_unit = speed_unit;
     }
     if (have_alt) {
-        __atomic_store_n(&g_alt_d100, (int32_t)lrintf(alt_val * 100.f), __ATOMIC_RELAXED);
-        __atomic_store_n(&g_alt_dec, alt_dec, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_alt_unit, alt_unit, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_alt_valid, 1, __ATOMIC_RELAXED);
-        g_alt_missing_us = 0;
-    } else if (g_alt_missing_us) {
-        if (now - g_alt_missing_us > 2000000u) __atomic_store_n(&g_alt_valid, 0, __ATOMIC_RELAXED);
-    } else {
-        g_alt_missing_us = now;
+        result.fields |= HUD_ALT;
+        result.alt_d100 = (int)lrintf(alt_val * 100.f);
+        result.alt_unit = alt_unit;
+        result.alt_dec = alt_dec;
     }
-    if (have_hdg) {
-        __atomic_store_n(&g_hdg_val, hdg, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_hdg_valid, 1, __ATOMIC_RELAXED);
-        g_hdg_missing_us = 0;
-    } else if (g_hdg_missing_us) {
-        if (now - g_hdg_missing_us > 2000000u) __atomic_store_n(&g_hdg_valid, 0, __ATOMIC_RELAXED);
-    } else {
-        g_hdg_missing_us = now;
+    if (have_hdg) { result.fields |= HUD_HDG; result.hdg = hdg; }
+    g_rows[row] = result;
+}
+
+static void merge_rows(int written, uint64_t now) {
+    telemetry t = g_latest;
+    int seen = 0;
+    float p = 0, r = 0;
+    for (int i = 0; i < OSD_ROWS; ++i) {
+        const telemetry *v = &g_rows[i];
+        int add = v->fields & ~seen;
+        if (add & ROW_PITCH) {
+            p = v->pitch;
+            if (i == written) t.pitch_at = now;
+        }
+        if (add & ROW_ROLL) {
+            r = v->roll;
+            if (i == written) t.roll_at = now;
+        }
+        if (add & HUD_SPEED) { t.speed = v->speed; t.speed_unit = v->speed_unit; }
+        if (add & HUD_ALT) {
+            t.alt_d100 = v->alt_d100;
+            t.alt_dec = v->alt_dec;
+            t.alt_unit = v->alt_unit;
+        }
+        if (add & HUD_HDG) t.hdg = v->hdg;
+        if (v->fields & HUD_THR) t.thr = v->thr;
+        if (v->fields & HUD_BATT) t.batt = v->batt;
+        seen |= v->fields;
     }
+    if ((seen & ROW_PITCH) && (seen & ROW_ROLL)) {
+        t.pitch = p;
+        t.roll = r;
+        /* Unrelated canvas writes must not revive stale attitude. */
+        t.at = t.pitch_at > t.roll_at ? t.pitch_at : t.roll_at;
+        seen |= HUD_ATT;
+    }
+    for (unsigned i = 0; i < 6; ++i) {
+        int bit = 1 << i;
+        if (seen & bit) { t.fields |= bit; g_missing[i] = 0; }
+        else if (!g_missing[i]) g_missing[i] = now;
+    }
+    g_latest = t;
+}
+
+static uint64_t g_last_write;
+static void reset_canvas(void) {
+    memset(g_osd, ' ', sizeof g_osd);
+    memset(g_rows, 0, sizeof g_rows);
 }
 
 static void osd_feed(duss_ev *ev) {
-    if (!ev || ev->len < 4) return;
+    if (!ev || !ev->len) return;
     const uint8_t *d = ev->data;
+    if (d[0] != OSD_CMD_CLEAR && (d[0] != OSD_CMD_WRITE || ev->len <= 4 ||
+        d[1] >= OSD_ROWS || d[2] >= OSD_COLS)) return;
     pthread_mutex_lock(&g_osd_mu);
-    if (d[0] == OSD_CMD_CLEAR) {
-        /* The FC clears the whole canvas a few times a second and repaints it: the cells go,
-         * the last pitch and roll stay (osd_parse starts the missing watchdog). */
-        memset(g_osd, ' ', sizeof g_osd);
-    } else if (d[0] == OSD_CMD_WRITE) {
-        int row = d[1], col = d[2];
-        if (row < OSD_ROWS) {
-            for (uint32_t i = 4; i < ev->len; i++) {
-                int c = col + (int)(i - 4);
-                if (c >= 0 && c < OSD_COLS) g_osd[row][c] = d[i];
-            }
-        }
-        osd_parse();
+    uint64_t now = now_us();
+    if (!g_last_write || now - g_last_write > OSD_STALE_US) {
+        reset_canvas();
+        memset(&g_latest, 0, sizeof g_latest);
+        memset(g_missing, 0, sizeof g_missing);
     }
-    g_osd_us = now_us();
-    __atomic_add_fetch(&g_osd_count, 1, __ATOMIC_RELAXED);
+    if (d[0] == OSD_CMD_CLEAR) {
+        reset_canvas();
+    } else {
+        int row = d[1], col = d[2];
+        size_t n = ev->len - 4;
+        if (n > (size_t)(OSD_COLS - col)) n = OSD_COLS - col;
+        if (memcmp(&g_osd[row][col], d + 4, n)) {
+            memcpy(&g_osd[row][col], d + 4, n);
+            parse_row(row);
+        }
+        g_last_write = now;
+    }
+    merge_rows(d[0] == OSD_CMD_WRITE ? d[1] : -1, now);
+    ++g_latest.count;
+    pthread_cond_signal(&g_input_cv);
+    pthread_mutex_unlock(&g_osd_mu);
+}
+
+static telemetry osd_snapshot(void) {
+    pthread_mutex_lock(&g_osd_mu);
+    telemetry t = g_latest;
+    uint64_t now = now_us();
+    if (!g_last_write || now - g_last_write > OSD_STALE_US) t.fields = 0;
+    for (unsigned i = 0; i < 6; ++i)
+        if (g_missing[i] && now - g_missing[i] > STALE_US) t.fields &= ~(1 << i);
+    if (now - t.pitch_at > STALE_US || now - t.roll_at > STALE_US) t.fields &= ~HUD_ATT;
+    pthread_mutex_unlock(&g_osd_mu);
+    return t;
+}
+
+/* Wake on new samples. Bound the wait for visibility, config and timeout checks. */
+static void wait_input(uint32_t count) {
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_nsec += 16000000L;
+    if (until.tv_nsec >= 1000000000L) { ++until.tv_sec; until.tv_nsec -= 1000000000L; }
+    pthread_mutex_lock(&g_osd_mu);
+    if (count == g_latest.count && !__atomic_load_n(&g_stop, __ATOMIC_RELAXED))
+        pthread_cond_timedwait(&g_input_cv, &g_osd_mu, &until);
     pthread_mutex_unlock(&g_osd_mu);
 }
 
@@ -1616,10 +1712,13 @@ static void osd_blank(uint8_t *d, uint32_t a, uint32_t b) {
 /* Blank the source OSD elements we replace with the HUD (pitch, roll, throttle, heading,
  * altitude, speed) in a write-string payload. Battery voltage and all other elements stay. */
 static int osd_filter_write(uint8_t *d, uint32_t len) {
+    int shown = __atomic_load_n(&g_presented, __ATOMIC_ACQUIRE);
+    if (!shown || now_us() - __atomic_load_n(&g_last_present_us, __ATOMIC_ACQUIRE) > STALE_US)
+        return 0;
     int changed = 0;
     for (uint32_t i = 4; i < len; ) {
         uint8_t c = d[i];
-        if (c == OSD_PITCH_LABEL || c == OSD_ROLL_LABEL) {
+        if ((shown & HUD_ATT) && (c == OSD_PITCH_LABEL || c == OSD_ROLL_LABEL)) {
             uint32_t end = i + 1;
             int digits = 0;
             while (end < len) {
@@ -1629,7 +1728,7 @@ static int osd_filter_write(uint8_t *d, uint32_t len) {
                 else break;
             }
             if (digits) { osd_blank(d, i, end); changed = 1; i = end; continue; }
-        } else if (c == OSD_THR_LABEL) {
+        } else if ((shown & HUD_THR) && c == OSD_THR_LABEL) {
             uint32_t end = i + 1;
             int digits = 0;
             while (end < len && end <= i + 3 && (osd_digit(d[end]) || d[end] == ' ')) {
@@ -1637,7 +1736,7 @@ static int osd_filter_write(uint8_t *d, uint32_t len) {
                 end++;
             }
             if (digits) { osd_blank(d, i, end); changed = 1; i = end; continue; }
-        } else if (c == OSD_SPEED_LABEL) {
+        } else if ((shown & HUD_SPEED) && c == OSD_SPEED_LABEL) {
             uint32_t end = i + 1;
             while (end < len && (d[end] == ' ' || d[end] == '+' || d[end] == '-' ||
                                  osd_digit(d[end]) || d[end] == '.')) end++;
@@ -1646,23 +1745,24 @@ static int osd_filter_write(uint8_t *d, uint32_t len) {
             changed = 1;
             i = end;
             continue;
-        } else if (c == OSD_ALTITUDE_LABEL) {
+        } else if ((shown & HUD_ALT) && c == OSD_ALTITUDE_LABEL) {
             uint32_t end = i + 1;
-            if (end < len && d[end] == '-') end++;
+            while (end < len && d[end] == ' ') end++;
+            if (end < len && (d[end] == '-' || d[end] == '+')) end++;
             while (end < len && (osd_digit(d[end]) || d[end] == '.')) end++;
             if (end < len && osd_alt_unit_sym(d[end])) end++;
             osd_blank(d, i, end);
             changed = 1;
             i = end;
             continue;
-        } else if (c >= OSD_HEADING_ARROW_MIN && c <= OSD_HEADING_ARROW_MAX) {
+        } else if ((shown & HUD_HDG) && c >= OSD_HEADING_ARROW_MIN && c <= OSD_HEADING_ARROW_MAX) {
             if (i + 3 < len && osd_digit(d[i + 1]) && osd_digit(d[i + 2]) && osd_digit(d[i + 3])) {
                 osd_blank(d, i, i + 4);
                 changed = 1;
                 i += 4;
                 continue;
             }
-        } else if (c >= OSD_HEADING_BAR_MIN && c <= OSD_HEADING_BAR_MAX) {
+        } else if ((shown & HUD_HDG) && c >= OSD_HEADING_BAR_MIN && c <= OSD_HEADING_BAR_MAX) {
             uint32_t end = i + 1;
             while (end < len && d[end] >= OSD_HEADING_BAR_MIN && d[end] <= OSD_HEADING_BAR_MAX) end++;
             osd_blank(d, i, end);
@@ -1699,34 +1799,20 @@ int tg_dp_process(void *client, duss_ev *ev, void *user) __asm__(DP_SYM);
 __attribute__((visibility("default")))
 int tg_dp_process(void *client, duss_ev *ev, void *user) {
     const int ready = __atomic_load_n(&g_mod_ready, __ATOMIC_ACQUIRE);
-    if (ready) osd_feed(ev);
+    int active = ready && __atomic_load_n(&g_enabled, __ATOMIC_RELAXED);
+    if (active) osd_feed(ev);
     dp_fn real = __atomic_load_n(&g_real_dp, __ATOMIC_RELAXED);
     if (!real) {
         real = (dp_fn)dlsym(RTLD_NEXT, DP_SYM);
         __atomic_store_n(&g_real_dp, real, __ATOMIC_RELAXED);
     }
     if (!real) return 0;
-    if (!ready) return real(client, ev, user);
+    if (!active) return real(client, ev, user);
     uint8_t fwd_buf[sizeof(duss_ev) + OSD_FWD_MAX] __attribute__((aligned(8)));
     duss_ev *fwd = osd_filter_event(ev, fwd_buf, sizeof fwd_buf);
     return real(client, fwd ? fwd : ev, user);
 }
 
-/* The aircraft's pitch and roll in degrees, and when the OSD was last heard from. 0: no readout
- * has been seen yet. */
-static int aircraft_latest(float *pitch, float *roll, uint64_t *t_us, uint64_t *osd_us, uint32_t *count) {
-    pthread_mutex_lock(&g_osd_mu);
-    int ok = g_att.valid;
-    if (ok) {
-        *pitch = g_att.pitch;
-        *roll = g_att.roll;
-        *t_us = g_att.t_us;
-    }
-    *osd_us = g_osd_us;
-    *count = g_osd_count;
-    pthread_mutex_unlock(&g_osd_mu);
-    return ok;
-}
 
 /* ---- attitude interpolation ------------------------------------------------- */
 
@@ -2042,7 +2128,7 @@ static float scalar_at(scalar_track *tr, uint64_t period_us, uint64_t t_us) {
  * out smoothly over the next couple of tenths of a second when a new altitude arrives. */
 #define ALT_VEL_TAU_S     0.25f   /* vertical-speed estimate time constant */
 #define ALT_CORR_TAU_S    0.20f   /* prediction-error correction time constant */
-#define ALT_MAX_EXTRAP_S  1.0f    /* stop integrating after this long without an update */
+#define ALT_MAX_EXTRAP_S  0.5f    /* expected interval between altitude samples */
 #define ALT_MAX_SPEED     100.f   /* m/s: reject a corrupt jump in the readout */
 
 typedef struct {
@@ -2056,6 +2142,15 @@ typedef struct {
 
 static void alt_reset(alt_track *a) {
     memset(a, 0, sizeof *a);
+}
+
+/* Let an unconfirmed trend decay back to the observation when the FC
+ * stops sending changes. Use the same curve to join consecutive samples. */
+static float alt_predict(const alt_track *a, float age) {
+    float dt = fminf(age, ALT_MAX_EXTRAP_S);
+    float travel = a->vz * dt;
+    if (age > dt) travel *= expf(-(age - dt) / ALT_CORR_TAU_S);
+    return a->v + travel + a->err * expf(-age / ALT_CORR_TAU_S);
 }
 
 static void alt_push(alt_track *a, float v, uint64_t t_us) {
@@ -2078,8 +2173,7 @@ static void alt_push(alt_track *a, float v, uint64_t t_us) {
         a->err = 0.f;
         return;
     }
-    const float age = dt < ALT_MAX_EXTRAP_S ? dt : ALT_MAX_EXTRAP_S;
-    const float pred = a->v + a->vz * age + a->err * expf(-dt / ALT_CORR_TAU_S);
+    const float pred = alt_predict(a, dt);
     float vmeas = (v - a->v) / dt;
     if (vmeas > ALT_MAX_SPEED) vmeas = ALT_MAX_SPEED;
     if (vmeas < -ALT_MAX_SPEED) vmeas = -ALT_MAX_SPEED;
@@ -2102,8 +2196,7 @@ static void alt_push(alt_track *a, float v, uint64_t t_us) {
 static float alt_at(const alt_track *a, uint64_t t_us) {
     if (!a->valid) return 0.f;
     float age = t_us >= a->t_us ? (float)(t_us - a->t_us) / 1000000.f : 0.f;
-    const float age_pred = age < ALT_MAX_EXTRAP_S ? age : ALT_MAX_EXTRAP_S;
-    return a->v + a->vz * age_pred + a->err * expf(-age / ALT_CORR_TAU_S);
+    return alt_predict(a, age);
 }
 
 
@@ -2224,7 +2317,26 @@ static struct {
 static pthread_mutex_t g_dir_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_dir_cv = PTHREAD_COND_INITIALIZER;
 static pthread_t g_panel_thread;
-static volatile int g_direct_active, g_direct_stop, g_hud_visible, g_vis_queued;
+static volatile int g_direct_active, g_direct_stop, g_vis_queued;
+static int g_output_failed;
+/* Accumulate on the panel thread and log on the worker, never per pixel. */
+typedef struct {
+    uint64_t draw, copy, submit, frames, late;
+} frame_times;
+static frame_times g_times;
+
+static void report_times(void) {
+    pthread_mutex_lock(&g_dir_mu);
+    frame_times t = g_times;
+    memset(&g_times, 0, sizeof g_times);
+    pthread_mutex_unlock(&g_dir_mu);
+    if (!t.frames) return;
+    TG_LOG(H, TG_DEBUG, "GFX1 mean us: draw %llu copy %llu sync+push %llu; over budget %llu/%llu; skipped %d errors %d (cumulative)",
+           (unsigned long long)(t.draw / t.frames), (unsigned long long)(t.copy / t.frames),
+           (unsigned long long)(t.submit / t.frames), (unsigned long long)t.late,
+           (unsigned long long)t.frames, __atomic_load_n(&g_dir.skipped, __ATOMIC_RELAXED),
+           __atomic_load_n(&g_dir.errors, __ATOMIC_RELAXED));
+}
 static volatile int g_arhome_owned;
 static char g_arhome_marker[400];
 
@@ -2239,8 +2351,10 @@ static volatile int g_feed_ok;
 static volatile uint64_t g_panel_us = 16667u;
 static volatile unsigned long g_render_count;
 
+static telemetry g_view;
 static void tape_state_init(void) {
     pthread_mutex_lock(&g_ai_mu);
+    memset(&g_view, 0, sizeof g_view);
     memset(&g_ai, 0, sizeof g_ai);
     memset(&g_as, 0, sizeof g_as);
     memset(g_tt, 0, sizeof g_tt);
@@ -2249,17 +2363,25 @@ static void tape_state_init(void) {
     pthread_mutex_unlock(&g_ai_mu);
 }
 
-static void tape_push_shared(int idx, float v, uint64_t t_us) {
+/* Publish units and validity with the corresponding filter state. */
+static void update_tapes(telemetry t, uint64_t now) {
     pthread_mutex_lock(&g_ai_mu);
-    if (idx == TAPE_ALT) alt_push(&g_at, v, t_us);
-    else scalar_push(&g_tt[idx], v, t_us);
-    pthread_mutex_unlock(&g_ai_mu);
-}
-
-static void tape_reset_shared(int idx) {
-    pthread_mutex_lock(&g_ai_mu);
-    if (idx == TAPE_ALT) alt_reset(&g_at);
-    else scalar_reset(&g_tt[idx]);
+    int added = t.fields & ~g_view.fields;
+    if (t.fields & HUD_SPEED) {
+        int reset = (added & HUD_SPEED) || t.speed_unit != g_view.speed_unit;
+        if (reset) scalar_reset(&g_tt[TAPE_SPEED]);
+        if (reset || t.speed != g_view.speed) scalar_push(&g_tt[TAPE_SPEED], t.speed, now);
+    }
+    if (t.fields & HUD_ALT) {
+        int reset = (added & HUD_ALT) || t.alt_unit != g_view.alt_unit;
+        if (reset) alt_reset(&g_at);
+        if (reset || t.alt_d100 != g_view.alt_d100) alt_push(&g_at, t.alt_d100 / 100.f, now);
+    }
+    if (t.fields & HUD_HDG) {
+        if (added & HUD_HDG) scalar_reset(&g_tt[TAPE_HDG]);
+        if ((added & HUD_HDG) || t.hdg != g_view.hdg) scalar_push(&g_tt[TAPE_HDG], t.hdg, now);
+    }
+    g_view = t;
     pthread_mutex_unlock(&g_ai_mu);
 }
 
@@ -2274,16 +2396,14 @@ static void tape_clock_shared(uint64_t period_us, uint64_t t_us) {
  * parser; the values themselves come from the interpolated + filtered tracks. */
 static void tape_at_shared(uint64_t period_us, uint64_t t_us, tape_view *tv) {
     memset(tv, 0, sizeof *tv);
-    int sv = __atomic_load_n(&g_speed_valid, __ATOMIC_RELAXED);
-    int sval = __atomic_load_n(&g_speed_val, __ATOMIC_RELAXED);
-    int su = __atomic_load_n(&g_speed_unit, __ATOMIC_RELAXED);
-    int av = __atomic_load_n(&g_alt_valid, __ATOMIC_RELAXED);
-    int ad100 = __atomic_load_n(&g_alt_d100, __ATOMIC_RELAXED);
-    int adec = __atomic_load_n(&g_alt_dec, __ATOMIC_RELAXED);
-    int au = __atomic_load_n(&g_alt_unit, __ATOMIC_RELAXED);
-    int hv = __atomic_load_n(&g_hdg_valid, __ATOMIC_RELAXED);
-    int hval = __atomic_load_n(&g_hdg_val, __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_ai_mu);
+    telemetry t = g_view;
+    int sv = t.fields & HUD_SPEED, av = t.fields & HUD_ALT, hv = t.fields & HUD_HDG;
+    int sval = t.speed, su = t.speed_unit, hval = t.hdg;
+    int ad100 = t.alt_d100, adec = t.alt_dec, au = t.alt_unit;
+    tv->alt_d100 = ad100;
+    tv->batt = (t.fields & HUD_BATT) ? t.batt : -1;
+    tv->thr = (t.fields & HUD_THR) ? t.thr : -1;
     if (sv) {
         tv->speed_ok = 1;
         tv->speed_unit = su;
@@ -2337,20 +2457,21 @@ static void att_debug_shared(uint64_t period_us, uint64_t t_us, float *pitch, fl
     pthread_mutex_unlock(&g_ai_mu);
 }
 
-static void hud_render_current(uint32_t *px, float pitch, float roll, uint64_t period_us, uint64_t t_us,
+static int hud_render_current(uint32_t *px, float pitch, float roll, uint64_t period_us, uint64_t t_us,
                                uint64_t *clear_bits) {
     tape_view tv;
     tape_at_shared(period_us, t_us, &tv);
     int src = __atomic_load_n(&g_source, __ATOMIC_RELAXED);
     int angle = src == SRC_AIRCRAFT ? __atomic_load_n(&g_angle, __ATOMIC_RELAXED) : 0;
+    int gauges = __atomic_load_n(&g_gauges, __ATOMIC_RELAXED);
     render(px, pitch, roll, __atomic_load_n(&g_proj, __ATOMIC_RELAXED), angle,
            __atomic_load_n(&g_span, __ATOMIC_RELAXED),
            __atomic_load_n(&g_width, __ATOMIC_RELAXED), __atomic_load_n(&g_opacity, __ATOMIC_RELAXED),
            __atomic_load_n(&g_labels, __ATOMIC_RELAXED),
-           __atomic_load_n(&g_gauges, __ATOMIC_RELAXED), __atomic_load_n(&g_batt_pct, __ATOMIC_RELAXED),
-           __atomic_load_n(&g_thr_pct, __ATOMIC_RELAXED) >= 0
-               ? __atomic_load_n(&g_thr_pct, __ATOMIC_RELAXED) : rc_throttle(), &tv,
-           clear_bits);
+           gauges, tv.batt, tv.thr >= 0 ? tv.thr : rc_throttle(), &tv, clear_bits);
+    return (src == SRC_AIRCRAFT ? HUD_ATT : 0) | (tv.speed_ok ? HUD_SPEED : 0) |
+           (tv.alt_ok ? HUD_ALT : 0) | (tv.hdg_ok ? HUD_HDG : 0) |
+           (gauges && tv.thr >= 0 ? HUD_THR : 0);
 }
 
 static int prop_is(const char *name, const char *want) {
@@ -2490,7 +2611,6 @@ static int direct_pop(void *inst, int8_t plane, void *fb, void *user) {
     } else {
         __atomic_add_fetch(&g_dir.dropped, 1, __ATOMIC_RELAXED);
     }
-    pthread_cond_broadcast(&g_dir_cv);
     pthread_mutex_unlock(&g_dir_mu);
     return 0;
 }
@@ -2527,7 +2647,10 @@ static int direct_load(void) {
 }
 
 static int direct_alloc(void) {
-    if (g_dir.desc[0]) return 0;
+    /* HAL memory is process-owned. Never retry a partial pool without a
+     * matching unmap/free API, or expose those slots to the panel thread. */
+    static int pool_state; /* 0 untried, -1 incomplete, 1 ready */
+    if (pool_state) return pool_state > 0 ? 0 : -1;
     void *ion = __atomic_load_n(&g_hal_ion_dev, __ATOMIC_ACQUIRE);
     if (!ion) {
         uint32_t zero = 0;
@@ -2544,17 +2667,20 @@ static int direct_alloc(void) {
     g_dir.stride = (uint32_t)((CARD_W * 4 + 255) & ~255);
     g_dir.size = g_dir.stride * (uint32_t)CARD_H;
     if (!g_dir.stage && !(g_dir.stage = calloc(1, g_dir.size))) return -1;
+    pool_state = -1;
     for (int i = 0; i < DIRECT_BUFS; i++) {
         void *f = calloc(1, DIRECT_FRM_SIZE);
         if (!f) return -1;
         void *mem = NULL, *va = NULL;
         if (g_dir.mem_alloc(ion, &mem, g_dir.size, 0x80, 0, 0) != 0) {
             TG_LOG(H, TG_WARN, "direct plane: frame %d allocation failed", i);
+            free(f);
             return -1;
         }
         *(void **)((uint8_t *)f + DIRECT_FRM_MEM) = mem;
         if ((g_dir.mem_map && g_dir.mem_map(mem, &va) != 0) || !va) {
             TG_LOG(H, TG_WARN, "direct plane: frame %d map failed", i);
+            free(f);
             return -1;
         }
         memset(va, 0, g_dir.size);          /* start fully transparent */
@@ -2569,6 +2695,7 @@ static int direct_alloc(void) {
         g_dir.desc[i] = f;
         g_dir.va[i] = va;
     }
+    pool_state = 1;
     return 0;
 }
 
@@ -2651,10 +2778,17 @@ static void direct_set_enabled(int on) {
     g_dir.blending_set(g_dir.disp, DIRECT_PLANE, &g_dir.blend);
 }
 
+static void wake_panel(void) {
+    pthread_mutex_lock(&g_dir_mu);
+    pthread_cond_signal(&g_dir_cv);
+    pthread_mutex_unlock(&g_dir_mu);
+}
+
 static void ui_vis_poll(void *arg) {
     (void)arg;
     int shown = D && D->overlay_shown() && !D->gui_hidden();
-    __atomic_store_n(&g_hud_visible, shown, __ATOMIC_RELAXED);
+    if (__atomic_exchange_n(&g_hud_visible, shown, __ATOMIC_ACQ_REL) != shown) wake_panel();
+    if (!shown) __atomic_store_n(&g_presented, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_vis_queued, 0, __ATOMIC_RELEASE);
 }
 
@@ -2691,32 +2825,57 @@ static void direct_copy_frame(int slot) {
     }
 }
 
+/* Both render paths should yield to normal-priority encoder work under
+ * contention. On Android these calls target this Linux thread only. */
+static void hud_thread_priority(const char *role) {
+    const int target_nice = 2;
+    const pid_t tid = (pid_t)syscall(__NR_gettid);
+    const struct sched_param normal = { .sched_priority = 0 };
+    int err = pthread_setschedparam(pthread_self(), SCHED_OTHER, &normal);
+    if (err) TG_LOG(H, TG_WARN, "%s: SCHED_OTHER failed (%d)", role, err);
+    if (setpriority(PRIO_PROCESS, (id_t)tid, target_nice) != 0) {
+        int e = errno;
+        TG_LOG(H, TG_WARN, "%s: nice %+d failed (%d)", role, target_nice, e);
+    }
+    int policy = sched_getscheduler(tid);
+    errno = 0;
+    int actual = getpriority(PRIO_PROCESS, (id_t)tid);
+    int ok = policy == SCHED_OTHER && !errno && actual == target_nice;
+    TG_LOG(H, ok ? TG_INFO : TG_WARN, "%s: tid=%d policy=%d nice=%d (target OTHER/%d)",
+           role, (int)tid, policy, actual, target_nice);
+}
+
 static void *panel_thread(void *arg) {
     (void)arg;
-    setpriority(PRIO_PROCESS, (id_t)syscall(__NR_gettid), -3);
-    struct sched_param sp;
-    memset(&sp, 0, sizeof sp);
-    sp.sched_priority = 10;             /* below DJI's media/DSP RT threads (rtprio 23) */
-    int rt = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
-    if (rt != 0) TG_LOG(H, TG_WARN, "direct plane: real-time scheduling refused (%d)", rt);
+    hud_thread_priority("HUD panel");
     int plane_on = 0;
+    unsigned push_errors = 0, sync_errors = 0;
+    uint64_t busy_since = 0;
     while (!__atomic_load_n(&g_direct_stop, __ATOMIC_RELAXED)) {
         int vis = __atomic_load_n(&g_hud_visible, __ATOMIC_RELAXED);
         int feed = __atomic_load_n(&g_feed_ok, __ATOMIC_RELAXED);
         if (!vis || !feed) {
+            busy_since = 0;
             if (plane_on) { direct_set_enabled(0); plane_on = 0; }
-            usleep(2000);
+            pthread_mutex_lock(&g_dir_mu);
+            while (!__atomic_load_n(&g_direct_stop, __ATOMIC_ACQUIRE) &&
+                   (!__atomic_load_n(&g_hud_visible, __ATOMIC_RELAXED) ||
+                    !__atomic_load_n(&g_feed_ok, __ATOMIC_RELAXED)))
+                pthread_cond_wait(&g_dir_cv, &g_dir_mu);
+            pthread_mutex_unlock(&g_dir_mu);
             continue;
         }
         if (!plane_on) {
             direct_set_enabled(1);
             plane_on = 1;
         }
-        if (g_dir.wait_sync) {
-            if (g_dir.wait_sync(g_dir.disp) != 0) usleep(1000);
-        } else {
+        if (!g_dir.wait_sync || g_dir.wait_sync(g_dir.disp) != 0) {
+            if (g_dir.wait_sync) {
+                __atomic_add_fetch(&g_dir.errors, 1, __ATOMIC_RELAXED);
+                if (++sync_errors >= 8) break;
+            }
             usleep((useconds_t)__atomic_load_n(&g_panel_us, __ATOMIC_RELAXED));
-        }
+        } else sync_errors = 0;
         if (__atomic_load_n(&g_direct_stop, __ATOMIC_RELAXED)) break;
         if (!__atomic_load_n(&g_hud_visible, __ATOMIC_RELAXED) ||
             !__atomic_load_n(&g_feed_ok, __ATOMIC_RELAXED)) continue;
@@ -2726,15 +2885,21 @@ static void *panel_thread(void *arg) {
         pthread_mutex_unlock(&g_dir_mu);
         if (slot < 0) {
             __atomic_add_fetch(&g_dir.skipped, 1, __ATOMIC_RELAXED);
+            uint64_t now = now_us();
+            if (!busy_since) busy_since = now;
+            if (now - busy_since > STALE_US) break;
             continue;
         }
+        busy_since = 0;
         uint64_t render_us = now_us();
         float pitch, roll;
         uint64_t period = __atomic_load_n(&g_panel_us, __ATOMIC_RELAXED);
         if (!att_at_shared(period, render_us, &pitch, &roll)) continue;
-        hud_render_current((uint32_t *)g_dir.stage, pitch, roll, period, render_us,
-                           g_dir.stage_bits);
+        int shown = hud_render_current((uint32_t *)g_dir.stage, pitch, roll, period, render_us,
+                                       g_dir.stage_bits);
+        uint64_t drawn = now_us();
         direct_copy_frame(slot);
+        uint64_t copied = now_us();
         *(uint64_t *)((uint8_t *)g_dir.desc[slot] + DIRECT_FRM_PTS) = render_us;
         if (g_dir.mem_sync)
             g_dir.mem_sync(*(void **)((uint8_t *)g_dir.desc[slot] + DIRECT_FRM_MEM), 1);
@@ -2743,21 +2908,39 @@ static void *panel_thread(void *arg) {
         g_dir.seq[slot] = g_dir.next_seq++;
         pthread_mutex_unlock(&g_dir_mu);
         int r = g_dir.push_frame(g_dir.disp, DIRECT_PLANE, g_dir.desc[slot]);
+        uint64_t submitted = now_us();
+        pthread_mutex_lock(&g_dir_mu);
+        g_times.draw += drawn - render_us;
+        g_times.copy += copied - drawn;
+        g_times.submit += submitted - copied;
+        ++g_times.frames;
+        if (submitted - render_us > period) ++g_times.late;
+        pthread_mutex_unlock(&g_dir_mu);
         if (r) {
             pthread_mutex_lock(&g_dir_mu);
             g_dir.busy[slot] = 0;
             pthread_mutex_unlock(&g_dir_mu);
             if (__atomic_add_fetch(&g_dir.errors, 1, __ATOMIC_RELAXED) <= 3)
                 TG_LOG(H, TG_WARN, "direct plane: push_frame failed (%d)", r);
-            usleep(2000);
+            __atomic_store_n(&g_presented, 0, __ATOMIC_RELEASE);
+            if (++push_errors >= 8) break;
+            usleep((useconds_t)period);
         } else {
+            push_errors = 0;
+            __atomic_store_n(&g_last_present_us, submitted, __ATOMIC_RELEASE);
+            if (__atomic_load_n(&g_feed_ok, __ATOMIC_RELAXED) &&
+                __atomic_load_n(&g_hud_visible, __ATOMIC_RELAXED))
+                __atomic_store_n(&g_presented, shown, __ATOMIC_RELEASE);
             __atomic_add_fetch(&g_dir.pushed, 1, __ATOMIC_RELAXED);
             __atomic_add_fetch(&g_render_count, 1, __ATOMIC_RELAXED);
             if (__atomic_load_n(&g_dir.pushed, __ATOMIC_RELAXED) == 1)
                 TG_LOG(H, TG_INFO, "direct plane: first frame pushed to GFX1");
         }
     }
+    __atomic_store_n(&g_presented, 0, __ATOMIC_RELEASE);
     if (plane_on) direct_set_enabled(0);
+    if (!__atomic_load_n(&g_direct_stop, __ATOMIC_ACQUIRE))
+        __atomic_store_n(&g_output_failed, 1, __ATOMIC_RELEASE);
     return NULL;
 }
 
@@ -2791,6 +2974,7 @@ static int direct_start(void) {
         return -1;
     }
     __atomic_store_n(&g_hud_visible, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_output_failed, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_vis_queued, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_direct_stop, 0, __ATOMIC_RELEASE);
     if (pthread_create(&g_panel_thread, NULL, panel_thread, NULL) != 0) {
@@ -2809,6 +2993,7 @@ static void direct_stop(void) {
     __atomic_store_n(&g_feed_ok, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_hud_visible, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_direct_stop, 1, __ATOMIC_RELEASE);
+    wake_panel();
     if (__atomic_exchange_n(&g_direct_active, 0, __ATOMIC_ACQ_REL))
         pthread_join(g_panel_thread, NULL);
     overlay_end();
@@ -2822,16 +3007,15 @@ static void direct_stop(void) {
 
 static void *worker(void *arg) {
     (void)arg;
+    hud_thread_priority("HUD worker/overlay");
     int fd = -1, last_open = TG_HUB_OK, last_event = TG_HUB_OK, logged_overlay = 0;
     long long next_try = 0, next_frame = 0;
     uint64_t last_sample = 0;
     tape_state_init();
-    int tape_spd_ok = 0, tape_spd = -1, tape_spd_unit = -1;
-    int tape_alt_ok = 0, tape_alt_d100 = 0, tape_alt_unit = -1;
-    int tape_hdg_ok = 0, tape_hdg = -1;
     float raw_pitch = 0.f, raw_roll = 0.f;
     int raw_valid = 0, have = 0, seen_push = 0;
     uint64_t last_debug = 0, lost_since = 0;
+    uint64_t last_report = 0;
     unsigned long last_ui_frames = 0;
     long long last_due_ms = 0, last_detect_ms = 0, last_panel_ms = 0, last_vis_ms = 0;
     double panel_hz = 60.0, panel_logged = -1.0;
@@ -2848,6 +3032,7 @@ static void *worker(void *arg) {
     while (!__atomic_load_n(&g_stop, __ATOMIC_RELAXED)) {
         int src = __atomic_load_n(&g_source, __ATOMIC_RELAXED);
         uint64_t now = now_us();
+        telemetry sample = osd_snapshot();
 
         if (src != SRC_HEAD) {
             /* The aircraft is here: its OSD arrives in this very process (the interposer above),
@@ -2860,19 +3045,16 @@ static void *worker(void *arg) {
                 next_try = 0;
                 last_open = TG_HUB_OK;
             }
-            float p, r;
-            uint64_t at, osd_at;
-            uint32_t osd_n;
-            int att_ok = aircraft_latest(&p, &r, &at, &osd_at, &osd_n);
-            uint64_t check_us = now_us();
-            if (att_ok && check_us - osd_at < OSD_STALE_US) {
+            float p = sample.pitch, r = sample.roll;
+            uint32_t osd_n = sample.count;
+            if (sample.fields & HUD_ATT) {
                 if (__atomic_load_n(&g_flip_pitch, __ATOMIC_RELAXED)) p = -p;
                 if (__atomic_load_n(&g_flip_roll, __ATOMIC_RELAXED)) r = -r;
                 if (!seen_push) {
                     seen_push = 1;
                     TG_LOG(H, TG_INFO, "aircraft attitude: reading the flight controller's OSD");
                 }
-                uint64_t t_sample = now_us();
+                uint64_t t_sample = sample.at;
                 if (!raw_valid || p != raw_pitch || r != raw_roll) {
                     raw_pitch = p;
                     raw_roll = r;
@@ -2887,26 +3069,25 @@ static void *worker(void *arg) {
                     float dp, dr, fp, fr;
                     att_debug_shared(panel_us, t_sample, &fp, &fr, &dp, &dr);
                     char spd_txt[24] = "-", alt_txt[24] = "-", hdg_txt[24] = "-";
-                    if (__atomic_load_n(&g_speed_valid, __ATOMIC_RELAXED)) {
-                        int spd_unit = __atomic_load_n(&g_speed_unit, __ATOMIC_RELAXED);
+                    if (sample.fields & HUD_SPEED) {
+                        int spd_unit = sample.speed_unit;
                         const char *su = speed_unit_text(spd_unit);
-                        snprintf(spd_txt, sizeof spd_txt, "%d%s%s", __atomic_load_n(&g_speed_val, __ATOMIC_RELAXED),
+                        snprintf(spd_txt, sizeof spd_txt, "%d%s%s", sample.speed,
                                  su[0] ? " " : "", su);
                     }
-                    if (__atomic_load_n(&g_alt_valid, __ATOMIC_RELAXED)) {
-                        format_alt_value(alt_txt, sizeof alt_txt, __atomic_load_n(&g_alt_d100, __ATOMIC_RELAXED),
-                                         __atomic_load_n(&g_alt_dec, __ATOMIC_RELAXED));
-                        const char *au = alt_unit_text(__atomic_load_n(&g_alt_unit, __ATOMIC_RELAXED));
+                    if (sample.fields & HUD_ALT) {
+                        format_alt_value(alt_txt, sizeof alt_txt, sample.alt_d100,
+                                         sample.alt_dec);
+                        const char *au = alt_unit_text(sample.alt_unit);
                         size_t an = strlen(alt_txt);
                         if (au[0] && an + 1 + strlen(au) < sizeof alt_txt) snprintf(alt_txt + an, sizeof alt_txt - an, " %s", au);
                     }
-                    if (__atomic_load_n(&g_hdg_valid, __ATOMIC_RELAXED))
-                        snprintf(hdg_txt, sizeof hdg_txt, "%03d", __atomic_load_n(&g_hdg_val, __ATOMIC_RELAXED));
+                    if (sample.fields & HUD_HDG)
+                        snprintf(hdg_txt, sizeof hdg_txt, "%03d", sample.hdg);
                     TG_LOG(H, TG_DEBUG, "aircraft attitude: pitch %+.1f roll %+.1f (OSD %+.1f/%+.1f, rate %+.0f/%+.0f deg/s, %u messages, batt %d%% thr %d%%, %lu renders, %lu UI frames, direct %d/%d/%d, OSD spd %s alt %s hdg %s)",
                            (double)fp, (double)fr, (double)p, (double)r, (double)dp, (double)dr, osd_n,
-                           __atomic_load_n(&g_batt_pct, __ATOMIC_RELAXED),
-                           __atomic_load_n(&g_thr_pct, __ATOMIC_RELAXED) >= 0
-                               ? __atomic_load_n(&g_thr_pct, __ATOMIC_RELAXED) : rc_throttle(),
+                           (sample.fields & HUD_BATT) ? sample.batt : -1,
+                           (sample.fields & HUD_THR) ? sample.thr : rc_throttle(),
                            __atomic_load_n(&g_render_count, __ATOMIC_RELAXED), D ? D->frames() : 0ul,
                            __atomic_load_n(&g_dir.pushed, __ATOMIC_RELAXED),
                            __atomic_load_n(&g_dir.popped, __ATOMIC_RELAXED),
@@ -2918,7 +3099,6 @@ static void *worker(void *arg) {
                 raw_valid = 0;
                 att_reset_shared();
                 status_set(LADDER_WAITING);
-                sleep_ms(10);
             }
         } else {
             if (fd < 0) {
@@ -2993,61 +3173,11 @@ static void *worker(void *arg) {
             }
         }
 
-        /* Feed the tape filters: push a new sample when the OSD readout changes, and reset on
-         * validity/unit changes so a reappearing readout starts at its new value. */
-        uint64_t tape_now = now_us();
-        int raw_spd_ok = __atomic_load_n(&g_speed_valid, __ATOMIC_RELAXED);
-        if (raw_spd_ok) {
-            int val = __atomic_load_n(&g_speed_val, __ATOMIC_RELAXED);
-            int unit = __atomic_load_n(&g_speed_unit, __ATOMIC_RELAXED);
-            if (!tape_spd_ok || unit != tape_spd_unit) tape_reset_shared(TAPE_SPEED);
-            if (!tape_spd_ok || val != tape_spd || unit != tape_spd_unit) {
-                tape_push_shared(TAPE_SPEED, (float)val, tape_now);
-                tape_spd = val;
-                tape_spd_unit = unit;
-            }
-            tape_spd_ok = 1;
-        } else if (tape_spd_ok) {
-            tape_reset_shared(TAPE_SPEED);
-            tape_spd_ok = 0;
-            tape_spd = -1;
-            tape_spd_unit = -1;
-        }
-        int raw_alt_ok = __atomic_load_n(&g_alt_valid, __ATOMIC_RELAXED);
-        if (raw_alt_ok) {
-            int d100 = __atomic_load_n(&g_alt_d100, __ATOMIC_RELAXED);
-            int unit = __atomic_load_n(&g_alt_unit, __ATOMIC_RELAXED);
-            if (!tape_alt_ok || unit != tape_alt_unit) tape_reset_shared(TAPE_ALT);
-            if (!tape_alt_ok || d100 != tape_alt_d100 || unit != tape_alt_unit) {
-                tape_push_shared(TAPE_ALT, (float)d100 / 100.f, tape_now);
-                tape_alt_d100 = d100;
-                tape_alt_unit = unit;
-            }
-            tape_alt_ok = 1;
-        } else if (tape_alt_ok) {
-            tape_reset_shared(TAPE_ALT);
-            tape_alt_ok = 0;
-            tape_alt_d100 = 0;
-            tape_alt_unit = -1;
-        }
-        int raw_hdg_ok = __atomic_load_n(&g_hdg_valid, __ATOMIC_RELAXED);
-        if (raw_hdg_ok) {
-            int val = __atomic_load_n(&g_hdg_val, __ATOMIC_RELAXED);
-            if (!tape_hdg_ok) tape_reset_shared(TAPE_HDG);
-            if (!tape_hdg_ok || val != tape_hdg) {
-                tape_push_shared(TAPE_HDG, (float)val, tape_now);
-                tape_hdg = val;
-            }
-            tape_hdg_ok = 1;
-        } else if (tape_hdg_ok) {
-            tape_reset_shared(TAPE_HDG);
-            tape_hdg_ok = 0;
-            tape_hdg = -1;
-        }
-
         uint64_t feed_now = now_us();
-        __atomic_store_n(&g_feed_ok, have && feed_now >= last_sample && feed_now - last_sample <= STALE_US,
-                         __ATOMIC_RELAXED);
+        update_tapes(sample, feed_now);
+        int fresh = have && feed_now >= last_sample && feed_now - last_sample <= STALE_US;
+        if (!fresh) __atomic_store_n(&g_presented, 0, __ATOMIC_RELEASE);
+        if (__atomic_exchange_n(&g_feed_ok, fresh, __ATOMIC_ACQ_REL) != fresh) wake_panel();
 
         /* Render one overlay frame per new UI frame (D->frames() counts the GUI's pushed
          * frames), so the card advances in step with the panel instead of beating against it
@@ -3085,15 +3215,24 @@ static void *worker(void *arg) {
             direct_ok = direct_start() == 0;
             if (!direct_ok) TG_LOG(H, TG_INFO, "output: direct GFX1 unavailable; using core.display overlay");
         }
-        if (direct_ok) {
-            if (D && t - last_vis_ms >= 50) {
-                last_vis_ms = t;
-                if (!__atomic_exchange_n(&g_vis_queued, 1, __ATOMIC_ACQ_REL)) {
-                    if (D->ui_post(ui_vis_poll, NULL) < 0)
-                        __atomic_store_n(&g_vis_queued, 0, __ATOMIC_RELEASE);
-                }
+        if (direct_ok && __atomic_load_n(&g_output_failed, __ATOMIC_ACQUIRE)) {
+            TG_LOG(H, TG_WARN, "GFX1 repeatedly failed, switching to core.display");
+            direct_stop();
+            direct_ok = 0;
+        }
+        if (D && g_ov.map && t - last_vis_ms >= 50) {
+            last_vis_ms = t;
+            if (!__atomic_exchange_n(&g_vis_queued, 1, __ATOMIC_ACQ_REL)) {
+                if (D->ui_post(ui_vis_poll, NULL) < 0)
+                    __atomic_store_n(&g_vis_queued, 0, __ATOMIC_RELEASE);
             }
-            sleep_ms(2);
+        }
+        if (direct_ok) {
+            if (feed_now - last_report >= 1000000) {
+                report_times();
+                last_report = feed_now;
+            }
+            if (src != SRC_HEAD) wait_input(sample.count);
             continue;
         }
         int due = 0, from_frame = 0;
@@ -3110,7 +3249,8 @@ static void *worker(void *arg) {
             due = 1;
         }
         if (!due) {
-            sleep_ms(1);
+            if (!have && src != SRC_HEAD) wait_input(sample.count);
+            else sleep_ms(1);
             continue;
         }
         last_due_ms = t;
@@ -3134,9 +3274,12 @@ static void *worker(void *arg) {
                 }
             }
             if (g_ov.map) {
-                hud_render_current(g_frame, pitch, roll, panel_us, render_us,
-                                   g_frame_prev_bits);
+                int shown = hud_render_current(g_frame, pitch, roll, panel_us, render_us,
+                                               g_frame_prev_bits);
                 overlay_write(g_frame);
+                __atomic_store_n(&g_last_present_us, render_us, __ATOMIC_RELEASE);
+                if (__atomic_load_n(&g_hud_visible, __ATOMIC_RELAXED))
+                    __atomic_store_n(&g_presented, shown, __ATOMIC_RELEASE);
                 __atomic_add_fetch(&g_render_count, 1, __ATOMIC_RELAXED);
             }
         } else if (g_ov.map) {
@@ -3150,6 +3293,7 @@ static void *worker(void *arg) {
 
     if (direct_ok) direct_stop();
     else overlay_end();
+    __atomic_store_n(&g_presented, 0, __ATOMIC_RELEASE);
     if (fd >= 0) tg_hub_close(fd);
     status_set(LADDER_OFF);
     return NULL;
@@ -3576,6 +3720,9 @@ static int start_worker(void) {
 static void stop_worker(void) {
     if (!g_running) return;
     __atomic_store_n(&g_stop, 1, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&g_osd_mu);
+    pthread_cond_signal(&g_input_cv);
+    pthread_mutex_unlock(&g_osd_mu);
     pthread_join(g_thread, NULL);
     g_running = 0;
 }
@@ -3592,6 +3739,9 @@ __attribute__((visibility("default"))) void tg_mod_changed(int what) {
         if (!g_running) start_worker();
     } else {
         stop_worker();
+        pthread_mutex_lock(&g_osd_mu);
+        g_last_write = 0;
+        pthread_mutex_unlock(&g_osd_mu);
     }
     pthread_mutex_unlock(&g_mu);
     if (!__atomic_load_n(&g_enabled, __ATOMIC_RELAXED)) status_set(D ? LADDER_OFF : LADDER_NO_DISPLAY);

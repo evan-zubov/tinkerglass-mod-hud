@@ -30,7 +30,9 @@ mods avoids colliding with the built-in `pitch_ladder` mod).
   numeric and compass bar), altitude and speed before DJI draws them, while still parsing
   the original values for the HUD. Battery voltage and the rest of the FC OSD stay visible
   and tinted. The filter runs live; turning the setting off restores the original elements
-  without a reload.
+  on the next FC repaint. Only hide a field after a visible HUD has submitted its replacement.
+  The original throttle stays visible with the gauges disabled. In Head mode the original
+  aircraft pitch and roll remain available.
 - Adds vertical bars below the speed and altitude pointers for battery/voltage (left, from
   pack voltage 2.5–4.2 V) and throttle stick (right) as percentages, with their labels level
   with the lower end of the tapes; they shift from the selected colour to red as the battery
@@ -82,8 +84,12 @@ interpolation between OSD updates and the same One Euro filter on the panel tick
 uses shortest-arc differences across 360° so the tape and filter do not spin the long way
 round through north, and each tape resets/snaps on a unit change, a long gap, or when its OSD
 readout disappears and reappears. The altitude OSD element is redrawn only about twice a
-second, so the altitude tape keeps a filtered vertical speed, integrates it between OSD
-updates, and blends each prediction error out smoothly when a new altitude arrives.
+second. Its pointer shows the last measured value. The scale predicts motion for up to
+0.5 seconds, then the prediction decays back to that measurement. Missing fields survive
+brief canvas repaints for 700 ms. Aircraft mode requires both attitude rows to refresh
+within that interval. After three seconds without OSD writes the entire canvas expires,
+including in Head mode. An unavailable battery or throttle shows dashes unless a local
+RC throttle reading is available.
 
 **Direct GFX1 presentation at panel refresh:** the HUD renders and pushes one straight-alpha
 960x1080 BGRA card to the display's GFX1 plane (below the stock UI's GFX0) once per panel
@@ -100,7 +106,18 @@ order 2, GFX1 order 1, or order 0 below GFX0 order 1 after a live `dji_arhome` r
 hidden immediately when core.display's overlay gate says the UI is busy (menus, dialogs,
 popups, quick bar, app lease). If the HAL handle, GFX1 or `dji_arhome` is unavailable, the
 mod falls back to the official `core.display` overlay card (`run/display/overlay`, one card
-per UI frame).
+per UI frame). Eight consecutive sync or push failures also trigger fallback. A partially
+allocated GFX1 buffer pool is quarantined until process restart. The fallback scans only
+the current and previous 16-pixel blocks after the first full publication.
+
+The HUD panel and fallback worker request SCHED_OTHER with nice +2. At startup
+each logs its Linux thread ID, scheduler policy (0 for SCHED_OTHER) and actual
+nice value. This gives normal nice 0 encoder threads more CPU weight when they
+compete for time. It does not impose a frame rate or change DJI thread priorities.
+
+The debug line beginning with `GFX1 mean us` gives average draw, copy and sync+push
+times in microseconds and the number of frames exceeding the panel period. It excludes
+the wait for vsync. Skipped frames and HAL errors are cumulative for the session.
 
 In the logs, `output: direct GFX1 plane 6, 960x1080 at 480,0, vsync-paced` (or the fallback
 `output: direct GFX1 unavailable; using core.display overlay`) shows the active path, and
@@ -161,6 +178,10 @@ example GPS speed before a GPS fix).
 
 ## Building and testing locally
 
+Run `node test/run.mjs <path-to-tinkerglass>` from this checkout with GCC and pthreads.
+The host test compiles selected production functions, mocks HAL memory failures and
+compares the sparse overlay writer with the SDK pixel for pixel.
+
 Place this checkout under `mods-external/` in a
 [tinkerglass platform checkout](https://github.com/tinkerglass-org/tinkerglass) (requires
 Node ≥ 24, pnpm, and Android NDK r25+):
@@ -205,8 +226,8 @@ with `mod-release.yml`. For marketplace discovery, add the `tinkerglass-mod` top
 GitHub repository settings and tag a release matching `version` in `mod.json`:
 
 ```sh
-git tag v1.16.1
-git push origin main v1.16.1
+git tag v1.16.4
+git push origin main v1.16.4
 ```
 
 ## License and credits
