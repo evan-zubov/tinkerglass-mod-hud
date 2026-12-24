@@ -183,6 +183,17 @@ static void status_set(int st) {
 }
 
 /* ---- the picture ----------------------------------------------------------- */
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#define HUD_NEON 1
+
+/* Alpha occupies the high byte. Only replace pixels if all four are transparent. */
+static inline int clear_four(const uint32_t *p) {
+    return (vmaxvq_u32(vld1q_u32(p)) >> 24) == 0;
+}
+#else
+#define HUD_NEON 0
+#endif
 
 typedef struct {
     uint32_t *px;
@@ -274,7 +285,14 @@ static inline void fill_run(canvas *c, int y, int x0, int x1, unsigned sr, unsig
         uint32_t col = (255u << 24) | (sr << 16) | (sg << 8) | sb;
         for (int x = x0; x < x1; x++) *p++ = col;
     } else {
-        for (int x = x0; x < x1; x++, p++) blend_pixel(p, sr, sg, sb, as);
+#if HUD_NEON
+        const uint32x4_t color = vdupq_n_u32((as << 24) | (sr << 16) | (sg << 8) | sb);
+        for (; x1 - x0 >= 4; x0 += 4, p += 4) {
+            if (clear_four(p)) vst1q_u32(p, color);
+            else for (int j = 0; j < 4; j++) blend_pixel(p + j, sr, sg, sb, as);
+        }
+#endif
+        for (; x0 < x1; x0++, p++) blend_pixel(p, sr, sg, sb, as);
     }
 }
 
@@ -298,6 +316,19 @@ static inline unsigned ink_alpha(const ink *in, float cov) {
     unsigned as = (unsigned)(a * 255.f + 0.5f);
     return as > 255u ? 255u : as;
 }
+
+#if HUD_NEON
+/* Four adjacent samples across an oblique stroke, using the scalar FMA rounding. */
+static inline void stroke_alpha4(unsigned as[4], int first, float line, float r, float cf, float opacity) {
+    const float32x4_t offsets = { 0.5f, 1.5f, 2.5f, 3.5f };
+    float32x4_t centers = vaddq_f32(vdupq_n_f32((float)first), offsets);
+    float32x4_t dist = vabdq_f32(centers, vdupq_n_f32(line));
+    float32x4_t cov = vfmsq_n_f32(vdupq_n_f32(r + 0.5f), dist, cf);
+    cov = vminq_f32(vdupq_n_f32(1.f), vmaxq_f32(cov, vdupq_n_f32(0.f)));
+    float32x4_t alpha = vmulq_n_f32(vmulq_n_f32(cov, opacity), g_alpha);
+    vst1q_u32(as, vcvtq_u32_f32(vfmaq_n_f32(vdupq_n_f32(0.5f), alpha, 255.f)));
+}
+#endif
 
 static void segment(canvas *c, float x0, float y0, float x1, float y1, float th, const ink *in) {
     float dx = x1 - x0, dy = y1 - y0, len2 = dx * dx + dy * dy;
@@ -372,10 +403,25 @@ static void segment(canvas *c, float x0, float y0, float x1, float y1, float th,
         }
         if (nx > 0 && bj1 >= bj0) {
             const unsigned sr = in->r8, sg = in->g8, sb = in->b8;
+#if HUD_NEON
+            uint32_t colors[16];
+            for (int q = 0; q < nx; q++)
+                colors[q] = (asv[q] << 24) | (sr << 16) | (sg << 8) | sb;
+#endif
             for (int i = bj0; i <= bj1; i++) {
                 g_row_bits[i] |= bmask;
                 uint32_t *row = &c->px[(size_t)i * (size_t)c->w];
-                for (int q = 0; q < nx; q++) blend_pixel(&row[xs[q]], sr, sg, sb, asv[q]);
+                int q = 0;
+#if HUD_NEON
+                for (; q + 4 <= nx; q += 4) {
+                    uint32_t *p = row + xs[q];
+                    if (xs[q + 3] == xs[q] + 3 && clear_four(p))
+                        vst1q_u32(p, vld1q_u32(colors + q));
+                    else for (int j = q; j < q + 4; j++)
+                        blend_pixel(&row[xs[j]], sr, sg, sb, asv[j]);
+                }
+#endif
+                for (; q < nx; q++) blend_pixel(&row[xs[q]], sr, sg, sb, asv[q]);
             }
         }
         for (int i = a; i <= b; i++) {
@@ -417,6 +463,14 @@ static void segment(canvas *c, float x0, float y0, float x1, float y1, float th,
                 int ya = (int)floorf(yline - r - 1.f), yb = (int)ceilf(yline + r + 1.f);
                 if (ya < 0) ya = 0;
                 if (yb >= c->h) yb = c->h - 1;
+#if HUD_NEON
+                for (; yb - ya >= 3; ya += 4) {
+                    unsigned as[4];
+                    stroke_alpha4(as, ya, yline, r, cf, in->a);
+                    for (int j = 0; j < 4; j++)
+                        if (as[j]) plot_pixel(c, i, ya + j, in->r8, in->g8, in->b8, as[j] > 255 ? 255 : as[j]);
+                }
+#endif
                 for (int k = ya; k <= yb; k++) {
                     float cov = r + 0.5f - fabsf((float)k + 0.5f - yline) * cf;
                     if (cov > 0.f) plot(c, i, k, in, cov);
@@ -446,6 +500,14 @@ static void segment(canvas *c, float x0, float y0, float x1, float y1, float th,
                 int xa = (int)floorf(xline - r - 1.f), xb = (int)ceilf(xline + r + 1.f);
                 if (xa < 0) xa = 0;
                 if (xb >= c->w) xb = c->w - 1;
+#if HUD_NEON
+                for (; xb - xa >= 3; xa += 4) {
+                    unsigned as[4];
+                    stroke_alpha4(as, xa, xline, r, cf, in->a);
+                    for (int j = 0; j < 4; j++)
+                        if (as[j]) plot_pixel(c, xa + j, i, in->r8, in->g8, in->b8, as[j] > 255 ? 255 : as[j]);
+                }
+#endif
                 for (int k = xa; k <= xb; k++) {
                     float cov = r + 0.5f - fabsf((float)k + 0.5f - xline) * cf;
                     if (cov > 0.f) plot(c, k, i, in, cov);

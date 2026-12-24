@@ -110,6 +110,10 @@ per UI frame). Eight consecutive sync or push failures also trigger fallback. A 
 allocated GFX1 buffer pool is quarantined until process restart. The fallback scans only
 the current and previous 16-pixel blocks after the first full publication.
 
+ARM64 NEON accelerates translucent spans, vertical strokes and coverage calculations for
+oblique strokes. Overlapping pixels retain scalar source-over blending. Other targets use
+the scalar renderer. The GFX1 buffer and copy path are unchanged.
+
 The HUD panel and fallback worker request SCHED_OTHER with nice +2. At startup
 each logs its Linux thread ID, scheduler policy (0 for SCHED_OTHER) and actual
 nice value. This gives normal nice 0 encoder threads more CPU weight when they
@@ -226,8 +230,8 @@ with `mod-release.yml`. For marketplace discovery, add the `tinkerglass-mod` top
 GitHub repository settings and tag a release matching `version` in `mod.json`:
 
 ```sh
-git tag v1.16.4
-git push origin main v1.16.4
+git tag -a v1.16.5 -m "HUD 1.16.5 with ARM NEON rasterization"
+git push origin main v1.16.5
 ```
 
 ## License and credits
