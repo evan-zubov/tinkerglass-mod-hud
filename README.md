@@ -91,11 +91,12 @@ within that interval. After three seconds without OSD writes the entire canvas e
 including in Head mode. An unavailable battery or throttle shows dashes unless a local
 RC throttle reading is available.
 
-**Direct GFX1 presentation at panel refresh:** the HUD renders and pushes one straight-alpha
-960x1080 BGRA card to the display's GFX1 plane (below the stock UI's GFX0) once per panel
-vsync, paced with `duss_hal_display_wait_sync_signal` and recycled through the display's
-frame-cycle callback. It runs at the panel's real rate (60 or 100 Hz) instead of the
-~15-20 Hz Embedded Wizard UI frame rate. To own GFX1 the mod stops `dji_arhome` (which keeps
+**Direct GFX1 presentation:** the HUD renders and pushes a straight-alpha
+960x1080 BGRA card to the display's GFX1 plane (below the stock UI's GFX0) on selected
+vsyncs, paced with `duss_hal_display_wait_sync_signal` and recycled through the display's
+frame-cycle callback. At 100 Hz it targets every second refresh (about 50 Hz).
+At 60 Hz it targets every refresh. The attitude and tape filters retain the panel tick.
+The core.display fallback keeps its original pacing. To own GFX1 the mod stops `dji_arhome` (which keeps
 GFX1 occupied) while the `dji_glasses` process lives and restores it when the process exits
 normally. While it owns GFX1 it leaves a marker in the mod's run directory; the next session
 picks that up, re-adopting the stopped service when the HUD is enabled or restoring it
@@ -120,8 +121,8 @@ nice value. This gives normal nice 0 encoder threads more CPU weight when they
 compete for time. It does not impose a frame rate or change DJI thread priorities.
 
 The debug line beginning with `GFX1 mean us` gives average draw, copy and sync+push
-times in microseconds and the number of frames exceeding the panel period. It excludes
-the wait for vsync. Skipped frames and HAL errors are cumulative for the session.
+times in microseconds and the number of frames exceeding the HUD budget (two panel periods at 100 Hz, one otherwise). It excludes
+the wait for vsync. Intentional pacing skips do not count as busy buffers. Skipped frames and HAL errors are cumulative for the session.
 
 In the logs, `output: direct GFX1 plane 6, 960x1080 at 480,0, vsync-paced` (or the fallback
 `output: direct GFX1 unavailable; using core.display overlay`) shows the active path, and
@@ -230,8 +231,8 @@ with `mod-release.yml`. For marketplace discovery, add the `tinkerglass-mod` top
 GitHub repository settings and tag a release matching `version` in `mod.json`:
 
 ```sh
-git tag -a v1.16.5 -m "HUD 1.16.5 with ARM NEON rasterization"
-git push origin main v1.16.5
+git tag -a v1.16.6 -m "HUD 1.16.6 with half-rate GFX1 at 100 Hz"
+git push origin main v1.16.6
 ```
 
 ## License and credits

@@ -21,6 +21,7 @@ const code = [
     section("#define OSD_FWD_MAX", "/* Prepare the event"),
     section("#define ALT_VEL_TAU_S", "/* ---- direct GFX1"),
     section("typedef struct __attribute__((packed)) {\n    uint8_t enable", "static pthread_mutex_t g_dir_mu"),
+    section("static unsigned hud_divisor(", "static void *panel_thread("),
     section("static int direct_alloc(", "/* dji_arhome's live"),
     section("static void overlay_write(", "static void overlay_end(")
 ].join("\n");
@@ -32,7 +33,7 @@ try {
         "-I", join(root, "gen"), "-I", resolve(process.argv[2] || "../tinkerglass", "device/sdk"),
         join(root, "test", "hud.c"), "-lm", "-o", exe], { stdio: "inherit" });
     for (let i = 0; i <= 6; ++i) execFileSync(exe, [String(i)], { stdio: "inherit" });
-    console.log("PASS: telemetry, source masking, altitude, overlay parity and GFX1 allocation/map failures");
+    console.log("PASS: HUD cadence, telemetry, source masking, altitude, overlay parity and GFX1 allocation/map failures");
 } finally {
     rmSync(dir, { recursive: true, force: true });
 }

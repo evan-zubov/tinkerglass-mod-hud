@@ -2267,7 +2267,7 @@ static float alt_at(const alt_track *a, uint64_t t_us) {
 /* dji_glasses owns GFX0 (the stock UI) on VOP0; GFX1 (plane 6, order 1, below GFX0's order 2)
  * is held by dji_arhome, whose frame is empty in the FPV view. When the HUD runs, dji_arhome is
  * stopped (as PC Display does for its GFX1 panes), the plane is acquired through DJI's HAL and
- * our 960x1080 card is pushed once per panel vsync with a frame-cycle callback. The official
+ * our 960x1080 card is pushed on selected vsyncs with a frame-cycle callback. The official
  * core.display overlay is still kept as a transparent, static gate so `overlay_shown()` gives
  * the same hide-under-menus/lease rules as before. If any of this is unavailable, the worker
  * falls back to the normal core.display overlay card. */
@@ -2907,17 +2907,30 @@ static void hud_thread_priority(const char *role) {
            role, (int)tid, policy, actual, target_nice);
 }
 
+/* Only halve the 100 Hz mode (including 100.08 and 100.33 Hz). */
+static unsigned hud_divisor(uint64_t period_us) {
+    return period_us >= 9500 && period_us <= 10500 ? 2u : 1u;
+}
+
+/* Called after vsync. Round elapsed time to the nearest panel tick so a draw
+ * that already missed one sync does not incur an extra wait. */
+static int hud_due(uint64_t period_us, uint64_t last_start, uint64_t now) {
+    return hud_divisor(period_us) == 1 || !last_start ||
+           now - last_start >= period_us + period_us / 2;
+}
+
 static void *panel_thread(void *arg) {
     (void)arg;
     hud_thread_priority("HUD panel");
     int plane_on = 0;
     unsigned push_errors = 0, sync_errors = 0;
-    uint64_t busy_since = 0;
+    uint64_t busy_since = 0, last_start = 0;
     while (!__atomic_load_n(&g_direct_stop, __ATOMIC_RELAXED)) {
         int vis = __atomic_load_n(&g_hud_visible, __ATOMIC_RELAXED);
         int feed = __atomic_load_n(&g_feed_ok, __ATOMIC_RELAXED);
         if (!vis || !feed) {
             busy_since = 0;
+            last_start = 0;
             if (plane_on) { direct_set_enabled(0); plane_on = 0; }
             pthread_mutex_lock(&g_dir_mu);
             while (!__atomic_load_n(&g_direct_stop, __ATOMIC_ACQUIRE) &&
@@ -2941,6 +2954,9 @@ static void *panel_thread(void *arg) {
         if (__atomic_load_n(&g_direct_stop, __ATOMIC_RELAXED)) break;
         if (!__atomic_load_n(&g_hud_visible, __ATOMIC_RELAXED) ||
             !__atomic_load_n(&g_feed_ok, __ATOMIC_RELAXED)) continue;
+        uint64_t period = __atomic_load_n(&g_panel_us, __ATOMIC_RELAXED);
+        uint64_t sync_us = now_us();
+        if (!hud_due(period, last_start, sync_us)) continue;
         int slot = -1;
         pthread_mutex_lock(&g_dir_mu);
         for (int i = 0; i < DIRECT_BUFS; i++) if (!g_dir.busy[i]) { slot = i; break; }
@@ -2955,7 +2971,6 @@ static void *panel_thread(void *arg) {
         busy_since = 0;
         uint64_t render_us = now_us();
         float pitch, roll;
-        uint64_t period = __atomic_load_n(&g_panel_us, __ATOMIC_RELAXED);
         if (!att_at_shared(period, render_us, &pitch, &roll)) continue;
         int shown = hud_render_current((uint32_t *)g_dir.stage, pitch, roll, period, render_us,
                                        g_dir.stage_bits);
@@ -2976,7 +2991,8 @@ static void *panel_thread(void *arg) {
         g_times.copy += copied - drawn;
         g_times.submit += submitted - copied;
         ++g_times.frames;
-        if (submitted - render_us > period) ++g_times.late;
+        if (submitted - render_us > period * hud_divisor(period)) ++g_times.late;
+        if (r == 0) last_start = hud_divisor(period) == 2 ? sync_us : 0;
         pthread_mutex_unlock(&g_dir_mu);
         if (r) {
             pthread_mutex_lock(&g_dir_mu);
@@ -3262,8 +3278,8 @@ static void *worker(void *arg) {
                 panel_hz = hz;
                 panel_us = (uint64_t)(1000000.0 / panel_hz + 0.5);
                 __atomic_store_n(&g_panel_us, panel_us, __ATOMIC_RELAXED);
-                TG_LOG(H, TG_INFO, "panel clock: %.2f Hz, filter tick %llu us", panel_hz,
-                       (unsigned long long)panel_us);
+                TG_LOG(H, TG_INFO, "panel clock: %.2f Hz, filter tick %llu us, GFX1 target %.2f Hz",
+                       panel_hz, (unsigned long long)panel_us, panel_hz / hud_divisor(panel_us));
             }
         }
         if (D && t - last_detect_ms >= 500) {

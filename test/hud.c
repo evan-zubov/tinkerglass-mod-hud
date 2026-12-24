@@ -117,6 +117,21 @@ int main(int argc, char **argv) {
     assert(step == (fail ? fail : 6));
     if (fail) return 0;
     for (int i = 0; i < DIRECT_BUFS; ++i) assert(g_dir.desc[i] && g_dir.va[i]);
+    const uint64_t periods[] = { 9967, 9992, 10000, 16667, 16683 };
+    for (unsigned i = 0; i < sizeof periods / sizeof periods[0]; i++) {
+        uint64_t period = periods[i], last = 0;
+        int count = 0;
+        for (int j = 0; j < 600; j++) {
+            uint64_t now = 1000000 + j * period + (j % 3) * 400;
+            if (hud_due(period, last, now)) { last = now; ++count; }
+        }
+        assert(count == (i < 3 ? 300 : 600));
+    }
+    assert(!hud_due(9967, 1000000, 1011000));
+    assert(hud_due(9967, 1000000, 1019800));
+    assert(hud_due(9967, 1000000, 1030000));
+    assert(hud_due(16683, 1000000, 1010000));
+    assert(hud_due(9967, 0, 1000));
     test_osd();
     test_overlay();
     for (int sign = -1; sign <= 1; sign += 2) {
