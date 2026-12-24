@@ -94,7 +94,15 @@ RC throttle reading is available.
 **Direct GFX1 presentation:** the HUD renders and pushes a straight-alpha
 960x1080 BGRA card to the display's GFX1 plane (below the stock UI's GFX0) on selected
 vsyncs, paced with `duss_hal_display_wait_sync_signal` and recycled through the display's
-frame-cycle callback. At 100 Hz it targets every second refresh (about 50 Hz).
+frame-cycle callback. At 100 Hz the panel thread prepares the next card in a free slot after
+submitting the previous one. It submits only on even VOP 0 VSYNC counts from
+`/proc/display/irq`. A missed deadline leaves the previous card visible. The next
+even wake can submit the prepared card up to five panel periods old. If the
+counter is unavailable, pacing falls back to the elapsed-time gate from 1.16.6.
+This selects a display phase. The recorder's capture phase is unknown.
+The extra wait can increase HUD latency. The debug line `GFX1 even VSync` counts
+successful submissions and their elapsed gaps rounded to panel ticks (1–4, other).
+Age measures time from render start through submission, including the wait for VSYNC.
 At 60 Hz it targets every refresh. The attitude and tape filters retain the panel tick.
 The core.display fallback keeps its original pacing. To own GFX1 the mod stops `dji_arhome` (which keeps
 GFX1 occupied) while the `dji_glasses` process lives and restores it when the process exits
@@ -231,8 +239,8 @@ with `mod-release.yml`. For marketplace discovery, add the `tinkerglass-mod` top
 GitHub repository settings and tag a release matching `version` in `mod.json`:
 
 ```sh
-git tag -a v1.16.6 -m "HUD 1.16.6 with half-rate GFX1 at 100 Hz"
-git push origin main v1.16.6
+git tag -a v1.16.7 -m "HUD 1.16.7 with even VSync submission"
+git push origin main v1.16.7
 ```
 
 ## License and credits

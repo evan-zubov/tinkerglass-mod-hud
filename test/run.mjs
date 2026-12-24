@@ -21,19 +21,24 @@ const code = [
     section("#define OSD_FWD_MAX", "/* Prepare the event"),
     section("#define ALT_VEL_TAU_S", "/* ---- direct GFX1"),
     section("typedef struct __attribute__((packed)) {\n    uint8_t enable", "static pthread_mutex_t g_dir_mu"),
-    section("static unsigned hud_divisor(", "static void *panel_thread("),
+    section("static unsigned hud_divisor(", "static int hud_irq_read("),
     section("static int direct_alloc(", "/* dji_arhome's live"),
     section("static void overlay_write(", "static void overlay_end(")
 ].join("\n");
 const dir = mkdtempSync(join(tmpdir(), "tg-hud-"));
 try {
     writeFileSync(join(dir, "hud.inc"), code);
+    writeFileSync(join(dir, "panel.inc"), [
+        section("static pthread_mutex_t g_dir_mu", "static pthread_t g_panel_thread"),
+        section("static volatile int g_direct_active", "static void report_times("),
+        section("static int hud_irq_read(", "static int direct_start(void) {")
+    ].join("\n"));
     const exe = join(dir, "test.exe");
     execFileSync(process.env.CC || "gcc", ["-O2", "-std=gnu11", "-pthread", "-I", dir,
         "-I", join(root, "gen"), "-I", resolve(process.argv[2] || "../tinkerglass", "device/sdk"),
         join(root, "test", "hud.c"), "-lm", "-o", exe], { stdio: "inherit" });
     for (let i = 0; i <= 6; ++i) execFileSync(exe, [String(i)], { stdio: "inherit" });
-    console.log("PASS: HUD cadence, telemetry, source masking, altitude, overlay parity and GFX1 allocation/map failures");
+    console.log("PASS: even VSync, panel transitions, HUD cadence, telemetry, source masking, altitude, overlay parity and GFX1 allocation/map failures");
 } finally {
     rmSync(dir, { recursive: true, force: true });
 }

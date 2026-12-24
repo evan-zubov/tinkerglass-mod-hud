@@ -17,6 +17,7 @@ static void *g_hal_ion_dev = &ion;
 static struct { tg_popup_hdr *map; } g_ov;
 static uint64_t g_frame_prev_bits[TG_PITCH_LADDER_OVERLAY_H];
 #include "hud.inc"
+#include "panel.h"
 
 static int step, fail;
 static int allocate(void *ctx, void **mem, uint32_t size, uint32_t flags, uint32_t x, uint32_t y) {
@@ -141,5 +142,6 @@ int main(int argc, char **argv) {
         assert(alt_at(&a, 1500000) == 100);
         assert(fabsf(alt_at(&a, 4000000) - a.v) < 0.001f);
     }
+    test_panel();
     return 0;
 }

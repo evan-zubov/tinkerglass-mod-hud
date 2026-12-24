@@ -2384,6 +2384,8 @@ static int g_output_failed;
 /* Accumulate on the panel thread and log on the worker, never per pixel. */
 typedef struct {
     uint64_t draw, copy, submit, frames, late;
+    unsigned gaps[5], phased;
+    uint64_t age_us, max_age_us;
 } frame_times;
 static frame_times g_times;
 
@@ -2398,6 +2400,10 @@ static void report_times(void) {
            (unsigned long long)(t.submit / t.frames), (unsigned long long)t.late,
            (unsigned long long)t.frames, __atomic_load_n(&g_dir.skipped, __ATOMIC_RELAXED),
            __atomic_load_n(&g_dir.errors, __ATOMIC_RELAXED));
+    if (t.phased)
+        TG_LOG(H, TG_DEBUG, "GFX1 even VSync: %u pushes, gaps ~10/20/30/40/other ms: %u/%u/%u/%u/%u, age avg/max %llu/%llu us",
+               t.phased, t.gaps[0], t.gaps[1], t.gaps[2], t.gaps[3], t.gaps[4],
+               (unsigned long long)(t.age_us / t.phased), (unsigned long long)t.max_age_us);
 }
 static volatile int g_arhome_owned;
 static char g_arhome_marker[400];
@@ -2919,18 +2925,97 @@ static int hud_due(uint64_t period_us, uint64_t last_start, uint64_t now) {
            now - last_start >= period_us + period_us / 2;
 }
 
+/* VOP 0's first IRQ column is the hardware VSYNC counter. A missed wake
+ * never changes which parity we select. */
+static int hud_irq_parse(const char *text, unsigned *seq) {
+    const char *row = strstr(text, "VOP 0:");
+    return row && sscanf(row, "VOP 0: %u", seq) == 1;
+}
+
+static int hud_even_sync(unsigned seq) { return (seq & 1u) == 0; }
+
+static unsigned hud_gap_bin(uint64_t gap, uint64_t period) {
+    uint64_t ticks = (gap + period / 2) / period;
+    return ticks >= 1 && ticks <= 4 ? (unsigned)ticks - 1 : 4;
+}
+
+static int hud_irq_read(int fd, unsigned *seq) {
+    char text[256];
+    ssize_t n = pread(fd, text, sizeof text - 1, 0);
+    if (n <= 0) return 0;
+    text[n] = 0;
+    return hud_irq_parse(text, seq);
+}
+
+typedef struct {
+    int slot, shown;
+    uint64_t render, drawn, copied, prepared;
+} hud_frame;
+
+static int hud_push(const hud_frame *f, uint64_t period, uint64_t *last_push) {
+    int slot = f->slot, shown = f->shown;
+    uint64_t render_us = f->render, drawn = f->drawn, copied = f->copied;
+    uint64_t before_push = now_us();
+    pthread_mutex_lock(&g_dir_mu);
+    g_dir.busy[slot] = 1;
+    g_dir.seq[slot] = g_dir.next_seq++;
+    pthread_mutex_unlock(&g_dir_mu);
+    int r = g_dir.push_frame(g_dir.disp, DIRECT_PLANE, g_dir.desc[slot]);
+    uint64_t submitted = now_us();
+    pthread_mutex_lock(&g_dir_mu);
+    g_times.draw += drawn - render_us;
+    g_times.copy += copied - drawn;
+    uint64_t submit_us = f->prepared - copied + (submitted - before_push);
+    g_times.submit += submit_us;
+    ++g_times.frames;
+    if (copied - render_us + submit_us > period * hud_divisor(period)) ++g_times.late;
+    if (!r && last_push) {
+        ++g_times.phased;
+        uint64_t age = submitted - render_us;
+        g_times.age_us += age;
+        if (age > g_times.max_age_us) g_times.max_age_us = age;
+        if (*last_push) ++g_times.gaps[hud_gap_bin(submitted - *last_push, period)];
+        *last_push = submitted;
+    }
+    pthread_mutex_unlock(&g_dir_mu);
+    if (r) {
+        pthread_mutex_lock(&g_dir_mu);
+        g_dir.busy[slot] = 0;
+        pthread_mutex_unlock(&g_dir_mu);
+        if (__atomic_add_fetch(&g_dir.errors, 1, __ATOMIC_RELAXED) <= 3)
+            TG_LOG(H, TG_WARN, "direct plane: push_frame failed (%d)", r);
+        __atomic_store_n(&g_presented, 0, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&g_last_present_us, submitted, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&g_feed_ok, __ATOMIC_RELAXED) &&
+            __atomic_load_n(&g_hud_visible, __ATOMIC_RELAXED))
+            __atomic_store_n(&g_presented, shown, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&g_dir.pushed, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_render_count, 1, __ATOMIC_RELAXED);
+        if (__atomic_load_n(&g_dir.pushed, __ATOMIC_RELAXED) == 1)
+            TG_LOG(H, TG_INFO, "direct plane: first frame pushed to GFX1");
+    }
+    return r;
+}
+
 static void *panel_thread(void *arg) {
     (void)arg;
     hud_thread_priority("HUD panel");
     int plane_on = 0;
     unsigned push_errors = 0, sync_errors = 0;
-    uint64_t busy_since = 0, last_start = 0;
+    uint64_t busy_since = 0, last_start = 0, last_push = 0;
+    hud_frame ready = { .slot = -1 };
+    int irq_fd = -1, use_irq = g_dir.wait_sync != NULL;
+    unsigned prev_irq = 0, repeats = 0;
+    int have_irq = 0;
     while (!__atomic_load_n(&g_direct_stop, __ATOMIC_RELAXED)) {
         int vis = __atomic_load_n(&g_hud_visible, __ATOMIC_RELAXED);
         int feed = __atomic_load_n(&g_feed_ok, __ATOMIC_RELAXED);
         if (!vis || !feed) {
             busy_since = 0;
-            last_start = 0;
+            last_start = last_push = 0;
+            ready.slot = -1;
+            have_irq = 0;
             if (plane_on) { direct_set_enabled(0); plane_on = 0; }
             pthread_mutex_lock(&g_dir_mu);
             while (!__atomic_load_n(&g_direct_stop, __ATOMIC_ACQUIRE) &&
@@ -2944,7 +3029,8 @@ static void *panel_thread(void *arg) {
             direct_set_enabled(1);
             plane_on = 1;
         }
-        if (!g_dir.wait_sync || g_dir.wait_sync(g_dir.disp) != 0) {
+        int synced = g_dir.wait_sync && g_dir.wait_sync(g_dir.disp) == 0;
+        if (!synced) {
             if (g_dir.wait_sync) {
                 __atomic_add_fetch(&g_dir.errors, 1, __ATOMIC_RELAXED);
                 if (++sync_errors >= 8) break;
@@ -2953,10 +3039,48 @@ static void *panel_thread(void *arg) {
         } else sync_errors = 0;
         if (__atomic_load_n(&g_direct_stop, __ATOMIC_RELAXED)) break;
         if (!__atomic_load_n(&g_hud_visible, __ATOMIC_RELAXED) ||
-            !__atomic_load_n(&g_feed_ok, __ATOMIC_RELAXED)) continue;
+            !__atomic_load_n(&g_feed_ok, __ATOMIC_RELAXED)) {
+            ready.slot = -1;
+            last_push = 0;
+            continue;
+        }
         uint64_t period = __atomic_load_n(&g_panel_us, __ATOMIC_RELAXED);
         uint64_t sync_us = now_us();
-        if (!hud_due(period, last_start, sync_us)) continue;
+        int phased = hud_divisor(period) == 2 && use_irq;
+        if (phased) {
+            if (!synced) continue;
+            if (irq_fd < 0) irq_fd = open("/proc/display/irq", O_RDONLY | O_CLOEXEC);
+            unsigned seq;
+            int valid = irq_fd >= 0 && hud_irq_read(irq_fd, &seq);
+            if (valid && have_irq && seq == prev_irq) {
+                if (++repeats < 3) continue;
+                valid = 0;
+            }
+            if (!valid) {
+                TG_LOG(H, TG_WARN, "GFX1 VSync counter unavailable, using elapsed-time pacing");
+                phased = use_irq = 0;
+            } else {
+                have_irq = 1;
+                prev_irq = seq;
+                repeats = 0;
+                if (!hud_even_sync(seq)) continue;
+            }
+        }
+        if (!phased) {
+            ready.slot = -1;
+            have_irq = 0;
+            last_push = 0;
+            if (!hud_due(period, last_start, sync_us)) continue;
+        } else if (ready.slot >= 0) {
+            /* Never submit stale telemetry after a stall. Wait time belongs to
+             * presentation pacing, not to the render/copy/submit measurements. */
+            if (sync_us - ready.render <= 5 * period) {
+                if (hud_push(&ready, period, &last_push)) {
+                    if (++push_errors >= 8) break;
+                } else push_errors = 0;
+            }
+            ready.slot = -1;
+        }
         int slot = -1;
         pthread_mutex_lock(&g_dir_mu);
         for (int i = 0; i < DIRECT_BUFS; i++) if (!g_dir.busy[i]) { slot = i; break; }
@@ -2980,42 +3104,20 @@ static void *panel_thread(void *arg) {
         *(uint64_t *)((uint8_t *)g_dir.desc[slot] + DIRECT_FRM_PTS) = render_us;
         if (g_dir.mem_sync)
             g_dir.mem_sync(*(void **)((uint8_t *)g_dir.desc[slot] + DIRECT_FRM_MEM), 1);
-        pthread_mutex_lock(&g_dir_mu);
-        g_dir.busy[slot] = 1;
-        g_dir.seq[slot] = g_dir.next_seq++;
-        pthread_mutex_unlock(&g_dir_mu);
-        int r = g_dir.push_frame(g_dir.disp, DIRECT_PLANE, g_dir.desc[slot]);
-        uint64_t submitted = now_us();
-        pthread_mutex_lock(&g_dir_mu);
-        g_times.draw += drawn - render_us;
-        g_times.copy += copied - drawn;
-        g_times.submit += submitted - copied;
-        ++g_times.frames;
-        if (submitted - render_us > period * hud_divisor(period)) ++g_times.late;
-        if (r == 0) last_start = hud_divisor(period) == 2 ? sync_us : 0;
-        pthread_mutex_unlock(&g_dir_mu);
+        ready = (hud_frame){ slot, shown, render_us, drawn, copied, now_us() };
+        if (phased) continue;  /* Single producer retains this free slot until the next even IRQ. */
+        int r = hud_push(&ready, period, NULL);
+        ready.slot = -1;  /* Never replay a 60 Hz buffer after a mode switch. */
         if (r) {
-            pthread_mutex_lock(&g_dir_mu);
-            g_dir.busy[slot] = 0;
-            pthread_mutex_unlock(&g_dir_mu);
-            if (__atomic_add_fetch(&g_dir.errors, 1, __ATOMIC_RELAXED) <= 3)
-                TG_LOG(H, TG_WARN, "direct plane: push_frame failed (%d)", r);
-            __atomic_store_n(&g_presented, 0, __ATOMIC_RELEASE);
             if (++push_errors >= 8) break;
             usleep((useconds_t)period);
         } else {
             push_errors = 0;
-            __atomic_store_n(&g_last_present_us, submitted, __ATOMIC_RELEASE);
-            if (__atomic_load_n(&g_feed_ok, __ATOMIC_RELAXED) &&
-                __atomic_load_n(&g_hud_visible, __ATOMIC_RELAXED))
-                __atomic_store_n(&g_presented, shown, __ATOMIC_RELEASE);
-            __atomic_add_fetch(&g_dir.pushed, 1, __ATOMIC_RELAXED);
-            __atomic_add_fetch(&g_render_count, 1, __ATOMIC_RELAXED);
-            if (__atomic_load_n(&g_dir.pushed, __ATOMIC_RELAXED) == 1)
-                TG_LOG(H, TG_INFO, "direct plane: first frame pushed to GFX1");
+            last_start = hud_divisor(period) == 2 ? sync_us : 0;
         }
     }
     __atomic_store_n(&g_presented, 0, __ATOMIC_RELEASE);
+    if (irq_fd >= 0) close(irq_fd);
     if (plane_on) direct_set_enabled(0);
     if (!__atomic_load_n(&g_direct_stop, __ATOMIC_ACQUIRE))
         __atomic_store_n(&g_output_failed, 1, __ATOMIC_RELEASE);
