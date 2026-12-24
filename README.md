@@ -1,7 +1,12 @@
-# TinkerGlass HUD — Pitch Ladder (`evan_zubov_hud`)
+# TinkerGlass HUD (`evan_zubov_hud`)
 
-A standalone [tinkerglass](https://github.com/tinkerglass-org/tinkerglass) mod: an
-aircraft-referenced, HUD-style pitch ladder drawn over DJI Goggles 3 video.
+A standalone [TinkerGlass](https://github.com/tinkerglass-org/tinkerglass) mod for DJI
+Goggles 3. It displays flight attitude, speed, altitude, heading, battery and throttle
+over the FPV view.
+
+**Upgrading from 1.16.8** — CPU Priority now defaults to HUD. The former VIDEO
+option is called DVR. TinkerGlass can reset an obsolete enum value to the new
+default, so select DVR after upgrading if you prefer the recording profile.
 
 The mod is ported from the built-in `pitch_ladder` mod in
 [tinkerglass](https://github.com/tinkerglass-org/tinkerglass) into a standalone repository
@@ -123,8 +128,8 @@ ARM64 NEON accelerates translucent spans, vertical strokes and coverage calculat
 oblique strokes. Overlapping pixels retain scalar source-over blending. Other targets use
 the scalar renderer. The GFX1 buffer and copy path are unchanged.
 
-**HUD priority** changes live. VIDEO (default) runs the panel and worker under
-SCHED_OTHER at nice +2. HUD restores the original direct panel settings from
+**CPU Priority** changes live. DVR runs the panel and worker under
+SCHED_OTHER at nice +2. HUD (default) restores the original direct panel settings from
 1.16.2 (SCHED_FIFO priority 10, nice -3) and uses SCHED_OTHER at nice 0 for
 the worker and fallback overlay. FIFO may reduce recording smoothness under
 load. Both modes keep the same VSync pacing and leave DJI threads untouched.
@@ -179,7 +184,8 @@ example GPS speed before a GPS fix).
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `enabled` | bool | `true` | Draw the ladder. |
+| `enabled` | bool | `true` | Show the HUD. |
+| `priority` | enum | `HUD` | CPU Priority. Choose `HUD` for real-time drawing or `DVR` to favour recording. |
 | `hide_sources` | bool | `true` | Hide the FC's own pitch, roll, throttle, heading, altitude and speed OSD elements so only the HUD shows them; battery voltage stays visible. |
 | `color` | enum | `white` | Flight-OSD and HUD tint: `green` (`#38FF7A`), `orange` (`#FF9A28`), `white`. |
 | `source` | enum | `Aircraft` | `Aircraft` = FC OSD pitch/roll; `Head` = goggles IMU. |
@@ -204,7 +210,7 @@ Node ≥ 24, pnpm, and Android NDK r25+):
 
 ```sh
 git clone https://github.com/tinkerglass-org/tinkerglass
-git clone https://github.com/evan-zubov/tg-hud tinkerglass/mods-external/tg-hud
+git clone https://github.com/evan-zubov/tinkerglass-mod-hud tinkerglass/mods-external/tg-hud
 cd tinkerglass && pnpm install
 ./tg dev build
 ./tg dev push evan_zubov_hud
@@ -242,8 +248,8 @@ with `mod-release.yml`. For marketplace discovery, add the `tinkerglass-mod` top
 GitHub repository settings and tag a release matching `version` in `mod.json`:
 
 ```sh
-git tag -a v1.16.8 -m "HUD 1.16.8 with live HUD priority"
-git push origin main v1.16.8
+git tag -a v1.16.9 -m "HUD 1.16.9 with HUD and DVR CPU profiles"
+git push origin main v1.16.9
 ```
 
 ## License and credits

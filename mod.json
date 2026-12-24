@@ -4,10 +4,10 @@
   "platforms": { "zv902": "1.0.1600" },
   "sdk": "^1.1.0",
   "id": "evan_zubov_hud",
-  "name": "Pitch Ladder",
-  "version": "1.16.8",
-  "summary": "An aircraft-referenced, HUD-style pitch ladder over DJI's picture: 10° rungs, dashed below the horizon, degree labels, roll and scrolling airspeed, altitude and heading tapes.",
-  "description": "Draws a HUD-style pitch ladder in OSD white over DJI's picture: a line where the horizon is, 10° pitch rungs above and below it (dashed below the horizon) with a claw at each inner end and degree labels outside, and the fixed flight-path symbol (a line with a W-shaped wiggle) in the middle. F-16 style scrolling tapes show airspeed on the left, altitude on the right and heading across the top, each with a moving numbered scale and a fixed semi-transparent pentagonal pointer; the values are read from the flight controller's OSD canvas using Betaflight's speed, altitude and heading symbols. The Hide OSD Sources option blanks the flight controller's own pitch, roll, throttle, heading, altitude and speed elements in the forwarded display stream while the HUD still reads them; battery voltage and the other OSD elements stay visible. Vertical bars below the speed and altitude pointers show the battery (left, from the pack voltage, 2.5-4.2 V) and the throttle stick (right) as percentages, their labels level with the lower end of the tapes; they stay white through their safe half and shade smoothly to red as the battery empties or the throttle nears full. Degree labels use the goggles' own OSD font, falling back to built-in seven-segment digits. It follows the aircraft, not your head. On an O4 Air Unit flown by a Betaflight/INAV controller the goggles receive no attitude from DJI at all, but the flight controller prints its exact pitch and roll into the OSD it sends (next to its horizon rulers): the mod reads those two numbers inside DJI's own process, so nothing is sent on the bus and the head IMU is not touched - DJI's head tracking keeps working. Turn on the pitch and roll readouts in the flight controller's OSD layout. 'Head' keeps the goggles' own IMU, for aircraft whose OSD has no such readout; that mode holds the head IMU stream, so DJI's head-tracking features may not get it. The picture is presented on the display's GFX1 plane once per panel frame (60 or 100 Hz vsync-paced), or through core.display's overlay card as a fallback, and it goes away while a menu, a panel or an app's own picture is shown.",
+  "name": "HUD",
+  "version": "1.16.9",
+  "summary": "Flight HUD for DJI Goggles 3 with pitch and roll, speed, altitude, heading, battery and throttle.",
+  "description": "Adds a horizon, pitch ladder, flight-path marker and scrolling telemetry scales to the FPV view. Aircraft mode reads pitch and roll from the flight controller's OSD. Enable both readouts in your OSD layout. Head mode uses the goggles' IMU instead. Battery and throttle bars, OSD colour and duplicate readout hiding are optional. CPU Priority defaults to HUD for real-time drawing. Select DVR to favour recording under load.",
   "authors": [
     {
       "name": "evan-zubov",
@@ -18,18 +18,18 @@
   "maturity": "alpha",
   "default": false,
   "capabilities": [
-    "Draws a pitch ladder over the goggles' picture",
+    "Draws attitude, flight telemetry and battery and throttle bars over the FPV view",
     "Scales the ladder with the connected camera and the live-view aspect ratio",
     "Scrolling F-16 style airspeed, altitude and heading tapes read from the flight controller OSD",
     "Optionally hides duplicate flight-controller OSD sources while still reading their values",
-    "Presents the ladder on GFX1 once per panel frame, with the core.display overlay as fallback",
+    "Presents the HUD on GFX1 at 60 Hz or half the 100 Hz panel rate, with a core.display fallback",
     "Reads the aircraft's pitch and roll from the flight controller's OSD"
   ],
   "requires": { "core.display": "^1.1.0", "core.hub": "^1.0.0" },
   "links": {
-    "source": "https://github.com/evan-zubov/tg-hud",
-    "homepage": "https://github.com/evan-zubov/tg-hud",
-    "issues": "https://github.com/evan-zubov/tg-hud/issues"
+    "source": "https://github.com/evan-zubov/tinkerglass-mod-hud",
+    "homepage": "https://github.com/evan-zubov/tinkerglass-mod-hud",
+    "issues": "https://github.com/evan-zubov/tinkerglass-mod-hud/issues"
   },
   "build": {
     "preload": {
@@ -41,19 +41,19 @@
   "config": {
     "enabled": {
       "type": "bool",
-      "label": "Pitch ladder",
+      "label": "HUD",
       "default": true,
       "live": true,
-      "help": "The ladder over DJI's picture. Off: nothing is drawn."
+      "help": "Show the attitude and telemetry overlay on the FPV view."
     },
     "priority": {
       "type": "enum",
-      "label": "HUD priority",
-      "default": "VIDEO",
-      "options": ["VIDEO", "HUD"],
+      "label": "CPU Priority",
+      "default": "HUD",
+      "options": ["HUD", "DVR"],
       "live": true,
       "when": { "enabled": [true] },
-      "help": "VIDEO gives recording more CPU time. HUD restores real-time rendering and may cause recording stutter."
+      "help": "HUD prioritizes real-time drawing. Select DVR if recording stutters."
     },
     "hide_sources": {
       "type": "bool",
@@ -70,7 +70,7 @@
       "options": ["green", "orange", "white"],
       "live": true,
       "when": { "enabled": [true] },
-      "help": "Tint of the flight OSD and our pitch ladder: the original flight-controller OSD glyphs and the HUD. green = #38FF7A, orange = #FF9A28, white = DJI's white."
+      "help": "Tint of the flight OSD and HUD: the original flight-controller OSD glyphs and the HUD. green = #38FF7A, orange = #FF9A28, white = DJI's white."
     },
     "source": {
       "type": "enum",
@@ -165,7 +165,7 @@
   "home": {
     "glyph": "display",
     "idle": "Off",
-    "hint": "An aircraft-referenced pitch ladder on the screen",
+    "hint": "Flight attitude, speed, altitude, heading, battery and throttle",
     "order": 620
   },
   "page": { "status": true }

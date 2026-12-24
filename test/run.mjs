@@ -21,6 +21,7 @@ const code = [
     section("#define OSD_FWD_MAX", "/* Prepare the event"),
     section("#define ALT_VEL_TAU_S", "/* ---- direct GFX1"),
     section("typedef struct __attribute__((packed)) {\n    uint8_t enable", "static pthread_mutex_t g_dir_mu"),
+    section("static int hud_priority_value(", "static int hud_priority_mode("),
     section("static unsigned hud_divisor(", "static int hud_irq_read("),
     section("static int direct_alloc(", "/* dji_arhome's live"),
     section("static void overlay_write(", "static void overlay_end(")

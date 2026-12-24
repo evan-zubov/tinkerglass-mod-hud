@@ -142,6 +142,8 @@ int main(int argc, char **argv) {
         assert(alt_at(&a, 1500000) == 100);
         assert(fabsf(alt_at(&a, 4000000) - a.v) < 0.001f);
     }
+    assert(hud_priority_value("HUD") && hud_priority_value(""));
+    assert(!hud_priority_value("DVR") && !hud_priority_value("VIDEO"));
     test_panel();
     return 0;
 }

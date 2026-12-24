@@ -1,5 +1,5 @@
 /*
- * evan_zubov_hud — a pitch ladder in the goggles' picture, referenced to the aircraft.
+ * evan_zubov_hud — flight attitude and telemetry over the goggles' FPV view.
  *
  * The attitude comes from the aircraft, not from the head. On an O4 Air Unit flown by a
  * Betaflight/INAV controller the goggles receive no aircraft attitude from DJI (no gimbal push, no
@@ -2895,7 +2895,11 @@ static void direct_copy_frame(int slot) {
 
 /* Only the direct panel thread used FIFO in 1.16.2. The worker stays
  * under normal scheduling, including when rendering the fallback overlay. */
-static int g_priority_hud;
+static int g_priority_hud = 1;
+
+static int hud_priority_value(const char *value) {
+    return strcmp(value, "DVR") != 0 && strcmp(value, "VIDEO") != 0;
+}
 
 static int hud_priority_mode(void) {
     return __atomic_load_n(&g_priority_hud, __ATOMIC_ACQUIRE);
@@ -2921,7 +2925,7 @@ static void hud_thread_priority(const char *role, int panel, int hud) {
     int ok = !errno && nice_value == target_nice && policy == target_policy &&
              got_rt && actual.sched_priority == target.sched_priority;
     TG_LOG(H, ok ? TG_INFO : TG_WARN, "%s: tid=%d policy=%d nice=%d rt=%d mode=%s target=%s/%d nice=%+d",
-           role, (int)tid, policy, nice_value, actual.sched_priority, hud ? "HUD" : "VIDEO",
+           role, (int)tid, policy, nice_value, actual.sched_priority, hud ? "HUD" : "DVR",
            fifo ? "FIFO" : "OTHER", target.sched_priority, target_nice);
 }
 
@@ -3892,7 +3896,7 @@ static void read_config(void) {
     __atomic_store_n(&g_flip_pitch, flip_pitch, __ATOMIC_RELAXED);
     __atomic_store_n(&g_flip_roll, flip_roll, __ATOMIC_RELAXED);
     __atomic_store_n(&g_hide_sources, hide_sources, __ATOMIC_RELAXED);
-    int hud = H->cfg_get(NULL, "priority", v, sizeof v) > 0 && !strcmp(v, "HUD");
+    int hud = H->cfg_get(NULL, "priority", v, sizeof v) <= 0 || hud_priority_value(v);
     if (__atomic_exchange_n(&g_priority_hud, hud, __ATOMIC_ACQ_REL) != hud)
         wake_panel();  /* Also apply changes while a menu hides the plane. */
 }
@@ -3999,7 +4003,7 @@ __attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {
     int rc = start_worker();
     pthread_mutex_unlock(&g_mu);
     if (rc < 0) return -1;
-    TG_LOG(H, TG_INFO, "ready: %s-referenced pitch ladder, %dx%d card at %d,%d", source_name(source),
+    TG_LOG(H, TG_INFO, "ready: %s-referenced HUD, %dx%d card at %d,%d", source_name(source),
            CARD_W, CARD_H, CARD_X, CARD_Y);
     return 0;
 }
