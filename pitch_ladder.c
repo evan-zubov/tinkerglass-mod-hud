@@ -2893,24 +2893,36 @@ static void direct_copy_frame(int slot) {
     }
 }
 
-/* Both render paths should yield to normal-priority encoder work under
- * contention. On Android these calls target this Linux thread only. */
-static void hud_thread_priority(const char *role) {
-    const int target_nice = 2;
+/* Only the direct panel thread used FIFO in 1.16.2. The worker stays
+ * under normal scheduling, including when rendering the fallback overlay. */
+static int g_priority_hud;
+
+static int hud_priority_mode(void) {
+    return __atomic_load_n(&g_priority_hud, __ATOMIC_ACQUIRE);
+}
+
+static void hud_thread_priority(const char *role, int panel, int hud) {
     const pid_t tid = (pid_t)syscall(__NR_gettid);
-    const struct sched_param normal = { .sched_priority = 0 };
-    int err = pthread_setschedparam(pthread_self(), SCHED_OTHER, &normal);
-    if (err) TG_LOG(H, TG_WARN, "%s: SCHED_OTHER failed (%d)", role, err);
+    const int fifo = panel && hud;
+    const int target_nice = fifo ? -3 : (hud ? 0 : 2);
+    const int target_policy = fifo ? SCHED_FIFO : SCHED_OTHER;
+    const struct sched_param target = { .sched_priority = fifo ? 10 : 0 };
+    int err = pthread_setschedparam(pthread_self(), target_policy, &target);
+    if (err) TG_LOG(H, TG_WARN, "%s: scheduler change failed (%d)", role, err);
     if (setpriority(PRIO_PROCESS, (id_t)tid, target_nice) != 0) {
         int e = errno;
         TG_LOG(H, TG_WARN, "%s: nice %+d failed (%d)", role, target_nice, e);
     }
     int policy = sched_getscheduler(tid);
+    struct sched_param actual = {0};
+    int got_rt = sched_getparam(tid, &actual) == 0;
     errno = 0;
-    int actual = getpriority(PRIO_PROCESS, (id_t)tid);
-    int ok = policy == SCHED_OTHER && !errno && actual == target_nice;
-    TG_LOG(H, ok ? TG_INFO : TG_WARN, "%s: tid=%d policy=%d nice=%d (target OTHER/%d)",
-           role, (int)tid, policy, actual, target_nice);
+    int nice_value = getpriority(PRIO_PROCESS, (id_t)tid);
+    int ok = !errno && nice_value == target_nice && policy == target_policy &&
+             got_rt && actual.sched_priority == target.sched_priority;
+    TG_LOG(H, ok ? TG_INFO : TG_WARN, "%s: tid=%d policy=%d nice=%d rt=%d mode=%s target=%s/%d nice=%+d",
+           role, (int)tid, policy, nice_value, actual.sched_priority, hud ? "HUD" : "VIDEO",
+           fifo ? "FIFO" : "OTHER", target.sched_priority, target_nice);
 }
 
 /* Only halve the 100 Hz mode (including 100.08 and 100.33 Hz). */
@@ -3000,7 +3012,7 @@ static int hud_push(const hud_frame *f, uint64_t period, uint64_t *last_push) {
 
 static void *panel_thread(void *arg) {
     (void)arg;
-    hud_thread_priority("HUD panel");
+    int priority = -1;
     int plane_on = 0;
     unsigned push_errors = 0, sync_errors = 0;
     uint64_t busy_since = 0, last_start = 0, last_push = 0;
@@ -3009,6 +3021,11 @@ static void *panel_thread(void *arg) {
     unsigned prev_irq = 0, repeats = 0;
     int have_irq = 0;
     while (!__atomic_load_n(&g_direct_stop, __ATOMIC_RELAXED)) {
+        int mode = hud_priority_mode();
+        if (mode != priority) {
+            hud_thread_priority("HUD panel", 1, mode);
+            priority = mode;
+        }
         int vis = __atomic_load_n(&g_hud_visible, __ATOMIC_RELAXED);
         int feed = __atomic_load_n(&g_feed_ok, __ATOMIC_RELAXED);
         if (!vis || !feed) {
@@ -3019,6 +3036,7 @@ static void *panel_thread(void *arg) {
             if (plane_on) { direct_set_enabled(0); plane_on = 0; }
             pthread_mutex_lock(&g_dir_mu);
             while (!__atomic_load_n(&g_direct_stop, __ATOMIC_ACQUIRE) &&
+                   hud_priority_mode() == priority &&
                    (!__atomic_load_n(&g_hud_visible, __ATOMIC_RELAXED) ||
                     !__atomic_load_n(&g_feed_ok, __ATOMIC_RELAXED)))
                 pthread_cond_wait(&g_dir_cv, &g_dir_mu);
@@ -3187,7 +3205,8 @@ static void direct_stop(void) {
 
 static void *worker(void *arg) {
     (void)arg;
-    hud_thread_priority("HUD worker/overlay");
+    int priority = hud_priority_mode();
+    hud_thread_priority("HUD worker/overlay", 0, priority);
     int fd = -1, last_open = TG_HUB_OK, last_event = TG_HUB_OK, logged_overlay = 0;
     long long next_try = 0, next_frame = 0;
     uint64_t last_sample = 0;
@@ -3210,6 +3229,11 @@ static void *worker(void *arg) {
 
     status_set(LADDER_WAITING);
     while (!__atomic_load_n(&g_stop, __ATOMIC_RELAXED)) {
+        int mode = hud_priority_mode();
+        if (mode != priority) {
+            hud_thread_priority("HUD worker/overlay", 0, mode);
+            priority = mode;
+        }
         int src = __atomic_load_n(&g_source, __ATOMIC_RELAXED);
         uint64_t now = now_us();
         telemetry sample = osd_snapshot();
@@ -3868,6 +3892,9 @@ static void read_config(void) {
     __atomic_store_n(&g_flip_pitch, flip_pitch, __ATOMIC_RELAXED);
     __atomic_store_n(&g_flip_roll, flip_roll, __ATOMIC_RELAXED);
     __atomic_store_n(&g_hide_sources, hide_sources, __ATOMIC_RELAXED);
+    int hud = H->cfg_get(NULL, "priority", v, sizeof v) > 0 && !strcmp(v, "HUD");
+    if (__atomic_exchange_n(&g_priority_hud, hud, __ATOMIC_ACQ_REL) != hud)
+        wake_panel();  /* Also apply changes while a menu hides the plane. */
 }
 
 static const char *source_name(int source) {

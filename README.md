@@ -123,10 +123,13 @@ ARM64 NEON accelerates translucent spans, vertical strokes and coverage calculat
 oblique strokes. Overlapping pixels retain scalar source-over blending. Other targets use
 the scalar renderer. The GFX1 buffer and copy path are unchanged.
 
-The HUD panel and fallback worker request SCHED_OTHER with nice +2. At startup
-each logs its Linux thread ID, scheduler policy (0 for SCHED_OTHER) and actual
-nice value. This gives normal nice 0 encoder threads more CPU weight when they
-compete for time. It does not impose a frame rate or change DJI thread priorities.
+**HUD priority** changes live. VIDEO (default) runs the panel and worker under
+SCHED_OTHER at nice +2. HUD restores the original direct panel settings from
+1.16.2 (SCHED_FIFO priority 10, nice -3) and uses SCHED_OTHER at nice 0 for
+the worker and fallback overlay. FIFO may reduce recording smoothness under
+load. Both modes keep the same VSync pacing and leave DJI threads untouched.
+The log shows the requested and actual scheduling parameters at startup and
+when the selection changes.
 
 The debug line beginning with `GFX1 mean us` gives average draw, copy and sync+push
 times in microseconds and the number of frames exceeding the HUD budget (two panel periods at 100 Hz, one otherwise). It excludes
@@ -239,8 +242,8 @@ with `mod-release.yml`. For marketplace discovery, add the `tinkerglass-mod` top
 GitHub repository settings and tag a release matching `version` in `mod.json`:
 
 ```sh
-git tag -a v1.16.7 -m "HUD 1.16.7 with even VSync submission"
-git push origin main v1.16.7
+git tag -a v1.16.8 -m "HUD 1.16.8 with live HUD priority"
+git push origin main v1.16.8
 ```
 
 ## License and credits

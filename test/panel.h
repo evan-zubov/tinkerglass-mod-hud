@@ -14,7 +14,9 @@ static int fake_render(void) { tick += 5000; return 1; }
 #define close(fd) ((void)0)
 #define pread(fd, buf, size, offset) fake_read(buf, size)
 #define usleep(...) ((void)0)
-#define hud_thread_priority(...) ((void)0)
+static int test_mode, changes;
+#define hud_priority_mode() test_mode
+#define hud_thread_priority(role,panel,mode) do { assert((panel) && (mode) == (changes % 2)); ++changes; } while (0)
 #define direct_set_enabled(...) ((void)0)
 #define att_at_shared(...) 1
 #define hud_render_current(...) fake_render()
@@ -25,6 +27,7 @@ static int fake_render(void) { tick += 5000; return 1; }
 #undef pread
 #undef usleep
 #undef hud_thread_priority
+#undef hud_priority_mode
 #undef direct_set_enabled
 #undef att_at_shared
 #undef hud_render_current
@@ -36,6 +39,7 @@ static int fake_wait(void *ctx) {
         return 0;
     }
     irq = sequence[step_index++];
+    test_mode = irq >= 4 && irq < 11;
     tick = 1000000 + irq * 10000;
     g_panel_us = irq == 11 || irq == 12 ? 16667 : 10000;
     memset(g_dir.busy, 0, sizeof g_dir.busy);
@@ -55,6 +59,8 @@ static void test_panel(void) {
     g_dir.push_frame = fake_push;
     g_hud_visible = g_feed_ok = readable = 1;
     panel_thread(NULL);
+    assert(changes == 3);
+    changes = 0;
     const unsigned expected[] = { 4, 8, 10, 11, 12, 16 };
     assert(nsent == sizeof expected / sizeof *expected);
     assert(!memcmp(sent, expected, sizeof expected));
