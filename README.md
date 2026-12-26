@@ -1,4 +1,4 @@
-# TinkerGlass HUD (`evan_zubov_hud`)
+# TinkerGlass HUD
 
 A standalone [TinkerGlass](https://github.com/tinkerglass-org/tinkerglass) mod for DJI
 Goggles 3. It displays flight attitude, speed, altitude, heading, battery and throttle
