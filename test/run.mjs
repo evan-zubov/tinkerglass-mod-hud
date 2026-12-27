@@ -22,6 +22,9 @@ const code = [
     section("/* The message as dji_glasses", "/* Wake on new samples"),
     section("#define OSD_FWD_MAX", "/* Exported, and named after DJI"),
     section("#define ALT_VEL_TAU_S", "/* ---- direct GFX1"),
+    section("enum { TINT_GREEN", "static volatile int g_tint"),
+    section("typedef struct {                        /* ewextbmp.h XBmpFrameRes", "static void tint_stock_resolve(void)"),
+    section("static int tint_build_atlas(", '__attribute__((visibility("default"))) void *EwLoadResource'),
     section("typedef struct __attribute__((packed)) {\n    uint8_t enable", "static pthread_mutex_t g_dir_mu"),
     section("static int hud_priority_value(", "static int hud_priority_mode("),
     section("static unsigned hud_divisor(", "static int hud_irq_read("),
@@ -42,7 +45,7 @@ try {
         "-I", join(root, "gen"), "-I", resolve(process.argv[2] || "../tinkerglass", "device/sdk"),
         join(root, "test", "hud.c"), "-lm", "-o", exe], { stdio: "inherit" });
     for (let i = 0; i <= 6; ++i) execFileSync(exe, [String(i)], { stdio: "inherit" });
-    console.log("PASS: HAL table guards, LZW, OSD bounds, even VSync, panel transitions, HUD cadence, telemetry, source masking, altitude, overlay parity and GFX1 allocation/map failures");
+    console.log("PASS: HAL table guards, LZW, font atlas extents, OSD bounds, even VSync, panel transitions, HUD cadence, telemetry, source masking, altitude, overlay parity and GFX1 allocation/map failures");
 } finally {
     rmSync(dir, { recursive: true, force: true });
 }

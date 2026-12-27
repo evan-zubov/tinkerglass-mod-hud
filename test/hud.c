@@ -13,6 +13,12 @@
 static uint64_t tick = 1000000;
 static uint64_t now_us(void) { return tick; }
 static int ion, g_enabled = 1, g_hide_sources = 1;
+static const void *H;
+static size_t mock_stream_len;
+static const void *mock_stream_addr;
+static size_t tint_elf_addr_size(const void *addr) {
+    return addr == mock_stream_addr ? mock_stream_len : 0;
+}
 #include "memory.h"
 static struct { tg_popup_hdr *map; } g_ov;
 static uint64_t g_frame_prev_bits[TG_PITCH_LADDER_OVERLAY_H];
@@ -138,10 +144,82 @@ static void test_overlay(void) {
     free(h); free(sdk); free(px);
 }
 
+static void test_tint(void) {
+    enum { FW = 16, FH = 16 };
+    const size_t bytes = (size_t)FW * FH * 4;
+    unsigned char *src = calloc(1, bytes);
+    for (size_t i = 0; i < bytes; i++) src[i] = (unsigned char)((i % 64) < 48 ? 0 : (i * 37u + 11u));
+    size_t slen = 0;
+    unsigned char *packed = tint_ew_pack(src, bytes, &slen);
+    assert(packed && slen >= 8 && slen < bytes);
+    unsigned char *stream = malloc(slen);
+    memcpy(stream, packed, slen);
+    free(packed);
+    unsigned char *back = malloc(bytes);
+    memset(back, 0xa5, bytes);
+    assert(tint_ew_unpack_at(stream, slen, 0, back, bytes) == 0);
+    assert(!memcmp(src, back, bytes));
+    free(src);
+
+    tint_bmp bmp;
+    tint_frame frame;
+    tint_entry entry;
+    tint_variant variant;
+    memset(&bmp, 0, sizeof bmp);
+    memset(&frame, 0, sizeof frame);
+    memset(&entry, 0, sizeof entry);
+    memset(&variant, 0, sizeof variant);
+    bmp.magic = 0x626D7064u;
+    bmp.format = 1;
+    bmp.frame_w = FW;
+    bmp.frame_h = FH;
+    bmp.frames = 1;
+    bmp.compressed = 1;
+    bmp.frame_res = &frame;
+    bmp.pixel1 = stream;
+    bmp.pixel2 = stream;
+    bmp.name = "MxDisplayPortBFHDFont";
+    entry.block = &bmp;
+    variant.entries = &entry;
+    variant.count = 1;
+    g_tint_stock[0] = &variant;
+
+    for (int k = 0; k < 7; k++) {
+        free(g_tat[0].stream);
+        memset(&g_tat[0], 0, sizeof g_tat[0]);
+        frame.pixel1 = 0;
+        bmp.pixel1 = stream;
+        mock_stream_addr = stream;
+        mock_stream_len = slen;
+        if (k == 1) mock_stream_len = 0;               /* symbol size unavailable */
+        if (k == 2) mock_stream_addr = stream + 4;     /* different symbol at this address */
+        if (k == 3) mock_stream_len = slen - 4;        /* one compressed word short */
+        if (k == 4) frame.pixel1 = (unsigned int)slen; /* frame offset outside stream */
+        if (k == 5) { frame.pixel1 = 1; }              /* unaligned frame offset */
+        unsigned char *offset_stream = NULL;
+        if (k == 6) {
+            offset_stream = malloc(slen + 4);
+            memcpy(offset_stream + 4, stream, slen);
+            bmp.pixel1 = offset_stream;
+            frame.pixel1 = 4;
+            mock_stream_addr = offset_stream;
+            mock_stream_len = slen + 4;
+        }
+        int ok = tint_build_atlas(0, TINT_GREEN);
+        assert(ok == (k == 0 || k == 6));
+        assert(ok ? g_tat[0].stream != NULL : g_tat[0].stream == NULL);
+        free(offset_stream);
+    }
+    free(g_tat[0].stream);
+    memset(&g_tat[0], 0, sizeof g_tat[0]);
+    free(back);
+    free(stream);
+}
+
 int main(int argc, char **argv) {
     fail = atoi(argv[1]);
     g_hal_ion_dev = &ion;
-    if (!fail) { test_hal(); test_codec(); }
+    if (!fail) { test_hal(); test_codec(); test_tint(); }
     g_dir.mem_alloc = allocate;
     g_dir.mem_map = map;
     assert(direct_alloc() == (fail ? -1 : 0));

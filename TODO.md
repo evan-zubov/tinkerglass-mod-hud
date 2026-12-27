@@ -2,11 +2,7 @@
 
 See [review of v1.16.9](https://github.com/tinkerglass-org/tinkerglass-mods/issues/13#issuecomment-8121915823) and [maintainer feedback](https://github.com/tinkerglass-org/tinkerglass-mods/issues/13#issuecomment-8122216841). Version numbers below are proposed milestones. Keep experimental builds local.
 
-## Font resource validation
-
-- [ ] Verify the compressed byte length of each DJI font atlas before decoding. The current descriptor supplies pixel dimensions, and the decoded size alone cannot establish the readable source extent.
-
-## 1.16.11 — Use core.display exclusively (P0–P1)
+## 1.16.12 — Use core.display exclusively (P0–P1)
 
 - [ ] Remove the HAL initialization and device-open hooks, ION table injection, direct GFX1 allocation, plane management and panel thread. Inspect the built library for residual hooks and HAL calls, including when HUD starts disabled.
 - [ ] Remove all changes to DJI system properties and service state. Test an upgrade from v1.16.9 with a stale gfx1.owned marker. Document how to restore stock service state after a reboot without the mod controlling dji_arhome.
@@ -15,13 +11,13 @@ See [review of v1.16.9](https://github.com/tinkerglass-org/tinkerglass-mods/issu
 - [ ] Remove SCHED_FIFO. Start with SCHED_OTHER and nice 0 for HUD, nice +2 for DVR. Keep HUD as the default. Verify the actual policy and nice value after live changes and handle denied priority changes.
 - [ ] Inspect ELF imports and exports against the target SDK's libc interposition rules. Add -U_FORTIFY_SOURCE only if applicable and document the decision.
 
-## 1.16.12 — Measure and optimize overlay rendering (P1)
+## 1.16.13 — Measure and optimize overlay rendering (P1)
 
 - [ ] Profile rendering, buffer copies and core.display composition separately. Check whether dirty regions reduce downstream copying.
 - [ ] Preserve NEON, dirty-block clearing, partial copies and cached glyphs. Check for per-frame allocations and stale pixels after moving or hiding elements.
 - [ ] Pace updates from UI frames with a bounded fallback. Avoid busy waiting, skip missed deadlines and suppress redundant copies without breaking freshness or visibility checks.
 
-## 1.16.13 — Compare scheduling and recording quality (P1)
+## 1.16.14 — Compare scheduling and recording quality (P1)
 
 - [ ] Compare SCHED_OTHER at nice 0 and -3 for HUD against nice +2 for DVR. Test switching both ways. Select the least aggressive setting that meets measured performance needs.
 - [ ] Compare HUD off, archived v1.16.9 GFX1 results and the new overlay at 1080p60 and 1080p100, each with DVR on and off. Record firmware, TinkerGlass build, HUD tag and commit for each run. Flag missing baseline data.

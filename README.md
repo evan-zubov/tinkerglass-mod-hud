@@ -236,6 +236,7 @@ contract.json                         # mod-specific constants
 gen/tg_evan_zubov_hud_contract.h      # generated from contract.json
 pitch_ladder.c                        # preload library source
 tint_ew.h                             # self-contained EW LZW stream codec for OSD tinting
+tint_elf.h                            # loaded-ELF symbol byte length for font atlas streams
 .github/workflows/ci.yml              # tinkerglass reusable mod-build / mod-release CI
 LICENSE, NOTICE, THIRD-PARTY-NOTICES  # AGPL-3.0-or-later and attributions
 ```

@@ -65,6 +65,18 @@ static int tint_ew_unpack(const unsigned char *src, size_t len, unsigned char *d
     return out == want ? 0 : -1;
 }
 
+/* Decode one frame from a resource whose compressed byte length is known from the ELF
+ * symbol. `offset` is the frame's byte offset into that stream. The whole source range is
+ * verified before the decoder reads any of it: the descriptor's pixel dimensions only give
+ * the decoded size, not how many compressed bytes are actually readable. */
+static int tint_ew_unpack_at(const unsigned char *src, size_t stream_len, size_t offset,
+                             unsigned char *dst, size_t want) {
+    if (!src || !dst || (offset & 3u) != 0 || offset >= stream_len) return -1;
+    size_t len = stream_len - offset;
+    if (len < 4 || (len & 3u) != 0) return -1;
+    return tint_ew_unpack(src + offset, len, dst, want);
+}
+
 typedef struct { unsigned char *buf; size_t len, cap, bitpos; } bitwr;
 
 static int bits_put(bitwr *w, int code, int n) {

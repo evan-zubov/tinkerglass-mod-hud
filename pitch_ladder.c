@@ -45,6 +45,7 @@
 #include "tg_status.h"
 #include "tg_evan_zubov_hud_contract.h"
 #include "tint_ew.h"
+#include "tint_elf.h"
 
 TG_MOD("evan_zubov_hud");
 
@@ -3594,8 +3595,10 @@ static int tint_build_atlas(int i, int color) {
     const size_t bytes = (size_t)fw * (size_t)fh * 4u;
     unsigned char *px = malloc(bytes);
     if (!px) return 0;
-    const unsigned char *src = (const unsigned char *)b->pixel1 + b->frame_res[0].pixel1;
-    if (tint_ew_unpack(src, bytes, px, bytes) != 0) {
+    /* The descriptor gives pixel dimensions only. Verify the readable compressed extent from
+     * the ELF symbol behind pixel1 before the decoder reads the stream. */
+    const size_t comp_len = tint_elf_addr_size(b->pixel1);
+    if (tint_ew_unpack_at(b->pixel1, comp_len, b->frame_res[0].pixel1, px, bytes) != 0) {
         free(px);
         return 0;
     }

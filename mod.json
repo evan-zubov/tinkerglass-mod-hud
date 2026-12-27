@@ -5,7 +5,7 @@
   "sdk": "^1.1.0",
   "id": "evan_zubov_hud",
   "name": "HUD",
-  "version": "1.16.10",
+  "version": "1.16.11",
   "summary": "Flight HUD for DJI Goggles 3 with pitch and roll, speed, altitude, heading, battery and throttle.",
   "description": "Adds a horizon, pitch ladder, flight-path marker and scrolling telemetry scales to the FPV view. Aircraft mode reads pitch and roll from the flight controller's OSD. Enable both readouts in your OSD layout. Head mode uses the goggles' IMU instead. Battery and throttle bars, OSD colour and duplicate readout hiding are optional. CPU Priority defaults to HUD for real-time drawing. Select DVR to favour recording under load.",
   "authors": [
