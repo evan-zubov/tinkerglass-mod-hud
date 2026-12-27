@@ -5,9 +5,9 @@
   "sdk": "^1.1.0",
   "id": "evan_zubov_hud",
   "name": "HUD",
-  "version": "1.16.12",
+  "version": "1.16.13",
   "summary": "Flight HUD for DJI Goggles 3 with pitch and roll, speed, altitude, heading, battery and throttle.",
-  "description": "Adds a horizon, pitch ladder, flight-path marker and scrolling telemetry scales to the FPV view. Aircraft mode reads pitch and roll from the flight controller's OSD. Enable both readouts in your OSD layout. Head mode uses the goggles' IMU instead. Battery and throttle bars, OSD colour and duplicate readout hiding are optional. CPU Priority defaults to HUD for real-time drawing. Select DVR to favour recording under load.",
+  "description": "Adds a horizon, pitch ladder, flight-path marker and scrolling telemetry scales to the FPV view. Aircraft mode reads pitch and roll from the flight controller's OSD. Enable both readouts in your OSD layout. Head mode uses the goggles' IMU instead. Battery and throttle bars, OSD colour and duplicate readout hiding are optional. The HUD shares the core.display overlay with other mods. CPU Priority defaults to HUD. Select DVR to favour recording under load.",
   "authors": [
     {
       "name": "evan-zubov",
@@ -22,7 +22,7 @@
     "Scales the ladder with the connected camera and the live-view aspect ratio",
     "Scrolling F-16 style airspeed, altitude and heading tapes read from the flight controller OSD",
     "Optionally hides duplicate flight-controller OSD sources while still reading their values",
-    "Presents the HUD on GFX1 at 60 Hz or half the 100 Hz panel rate, with a core.display fallback",
+    "Uses only the core.display overlay and follows DJI UI frames. A busy overlay leaves the original OSD intact.",
     "Reads the aircraft's pitch and roll from the flight controller's OSD"
   ],
   "requires": { "core.display": "^1.1.0", "core.hub": "^1.0.0" },
@@ -53,7 +53,7 @@
       "options": ["HUD", "DVR"],
       "live": true,
       "when": { "enabled": [true] },
-      "help": "HUD prioritizes real-time drawing. Select DVR if recording stutters."
+      "help": "HUD uses normal priority (nice 0). DVR lowers the HUD worker to nice +2. Neither changes DJI encoder settings."
     },
     "hide_sources": {
       "type": "bool",

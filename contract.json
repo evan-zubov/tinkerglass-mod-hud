@@ -1,9 +1,9 @@
 {
   "pitch_ladder": {
-    "$comment": "The overlay card (screen pixels), the fallback frame interval, the One Euro filter (min_cutoff Hz at rest, beta Hz per deg/s of speed, d_cutoff Hz for the speed estimate), when a sample is stale, and how often to retry the hub in head mode. The card is full screen height so its rectilinear camera projection has the same vertical scale as Flight Path Vector.",
+    "$comment": "The overlay card (screen pixels), the maximum wait for a UI frame, the One Euro filter (min_cutoff Hz at rest, beta Hz per deg/s of speed, d_cutoff Hz for the speed estimate), when a sample is stale, and how often to retry the hub in head mode. The card is full screen height so its rectilinear camera projection has the same vertical scale as Flight Path Vector.",
     "overlay_w": 960,
     "overlay_h": 1080,
-    "frame_ms": 16,
+    "stall_ms": 250,
     "min_cutoff": 0.6,
     "beta": 0.02,
     "d_cutoff": 1.0,

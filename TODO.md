@@ -6,20 +6,18 @@ See [review of v1.16.9](https://github.com/tinkerglass-org/tinkerglass-mods/issu
 
 - [ ] Confirm on Goggles 3 firmware 01.00.1600 that all four DJI OSD atlas streams expose readable dynamic symbols with valid byte extents, so OSD tinting remains active.
 
-## 1.16.13 — Use core.display exclusively (P0–P1)
+## 1.16.13 — Verify core.display on Goggles 3
 
-- [ ] Remove the HAL initialization and device-open hooks, ION table injection, direct GFX1 allocation, plane management and panel thread. Inspect the built library for residual hooks and HAL calls, including when HUD starts disabled.
-- [ ] Remove all changes to DJI system properties and service state. Test an upgrade from v1.16.9 with a stale gfx1.owned marker. Document how to restore stock service state after a reboot without the mod controlling dji_arhome.
-- [ ] Use the core.display overlay for all HUD output. Release it on disable or signal loss. Verify that a busy, hidden or unavailable overlay leaves the original flight-controller OSD visible.
-- [ ] Remove property polling from initialization and shutdown. Audit worker waits and joins with no frames or telemetry. Measure initialization and disable latency against targets of 50 ms and 100 ms respectively.
-- [ ] Remove SCHED_FIFO. Start with SCHED_OTHER and nice 0 for HUD, nice +2 for DVR. Keep HUD as the default. Verify the actual policy and nice value after live changes and handle denied priority changes.
-- [ ] Inspect ELF imports and exports against the target SDK's libc interposition rules. Add -U_FORTIFY_SOURCE only if applicable and document the decision.
+- [ ] Verify on-device startup with HUD enabled and disabled, including migration from a previous direct-plane build with a stale gfx1.owned marker. Reboot and check both eyepieces, DJI service state and the stock UI.
+- [ ] Test overlay contention, menu hide/restore, IMU disconnect, stale attitude, rapid source changes and disabling HUD. Confirm the original FC OSD returns and other overlay owners remain unaffected.
+- [ ] Measure initialization and release latency against 50 ms and 100 ms targets, including unresponsive core.hub and idle UI cases. Check actual SCHED_OTHER and nice values after switching HUD (0) ↔ DVR (+2).
+- [ ] Compare UI, render and publication rates, sample age, dirty area and CPU against recordings before deciding whether to merge core-display or discuss a platform API extension.
 
 ## 1.16.14 — Measure and optimize overlay rendering (P1)
 
 - [ ] Profile rendering, buffer copies and core.display composition separately. Check whether dirty regions reduce downstream copying.
-- [ ] Preserve NEON, dirty-block clearing, partial copies and cached glyphs. Check for per-frame allocations and stale pixels after moving or hiding elements.
-- [ ] Pace updates from UI frames with a bounded fallback. Avoid busy waiting, skip missed deadlines and suppress redundant copies without breaking freshness or visibility checks.
+- [ ] Check for per-frame allocations and stale pixels after moving or hiding elements on hardware.
+- [ ] Measure idle wakeups and redundant rendering when the UI stalls. Evaluate a lower wakeup rate without breaking freshness or visibility checks.
 
 ## 1.16.15 — Compare scheduling and recording quality (P1)
 

@@ -12,7 +12,7 @@
 #define TG_LOG(...) ((void)0)
 static uint64_t tick = 1000000;
 static uint64_t now_us(void) { return tick; }
-static int ion, g_enabled = 1, g_hide_sources = 1;
+static int g_enabled = 1, g_hide_sources = 1;
 static const void *H;
 static size_t mock_stream_len;
 static const void *mock_stream_addr;
@@ -20,22 +20,15 @@ static size_t tint_elf_addr_size(const void *addr) {
     return addr == mock_stream_addr ? mock_stream_len : 0;
 }
 #include "memory.h"
-static struct { tg_popup_hdr *map; } g_ov;
+static struct {
+    tg_popup_hdr *map;
+    int fd, lock_fd;
+    size_t len;
+    const char *path;
+} g_ov = { .fd = -1, .lock_fd = -1, .path = "overlay" };
 static uint64_t g_frame_prev_bits[TG_PITCH_LADDER_OVERLAY_H];
 #include "hud.inc"
-#include "panel.h"
-
-static int step, fail;
-static int allocate(void *ctx, void **mem, uint32_t size, uint32_t flags, uint32_t x, uint32_t y) {
-    if (++step == fail) return -1;
-    *mem = malloc(size);
-    return *mem ? 0 : -1;
-}
-static int map(void *mem, void **va) {
-    if (++step == fail) return -1;
-    *va = mem;
-    return 0;
-}
+#include "overlay.h"
 
 static void send_row(int row, int col, const char *s) {
     duss_ev *e = calloc(1, sizeof(*e) + 4 + strlen(s));
@@ -68,6 +61,10 @@ static void test_osd(void) {
     g_presented = HUD_SPEED;
     assert(!osd_filter_write(buf, sizeof buf)); /* no recent frame */
     g_last_present_us = tick;
+    assert(!osd_filter_write(buf, sizeof buf)); /* no visibility confirmation */
+    g_visible_us = tick - 150001;
+    assert(!osd_filter_write(buf, sizeof buf)); /* UI stopped answering */
+    g_visible_us = tick;
     assert(osd_filter_write(buf, sizeof buf) && buf[4] == OSD_THR_LABEL && buf[8] == ' ');
     tick += STALE_US + 1;
     send_row(2, 2, "51");
@@ -104,7 +101,7 @@ static void test_osd_bounds(void) {
     uint8_t storage[sizeof(duss_ev) + OSD_FWD_MAX + 1];
     memset(storage, 0xa5, sizeof storage);
     g_presented = HUD_SPEED;
-    g_last_present_us = tick;
+    g_visible_us = g_last_present_us = tick;
     e->data[0] = OSD_CMD_WRITE;
     e->len = OSD_FWD_MAX;
     e->data[e->len - 2] = OSD_SPEED_LABEL;
@@ -138,9 +135,13 @@ static void test_overlay(void) {
             }
         }
         tg_popup_write_card(sdk, px, CARD_W, 0);
-        overlay_write(px);
+        unsigned area = overlay_write(px);
+        assert(area <= CARD_W * CARD_H);
+        if (!n) assert(area == CARD_W * CARD_H);
+        if (n % 4 == 1) assert(!area);
         assert(!memcmp(h, sdk, bytes));
     }
+    g_ov.map = NULL;
     free(h); free(sdk); free(px);
 }
 
@@ -216,32 +217,10 @@ static void test_tint(void) {
     free(stream);
 }
 
-int main(int argc, char **argv) {
-    fail = atoi(argv[1]);
-    g_hal_ion_dev = &ion;
-    if (!fail) { test_hal(); test_codec(); test_tint(); }
-    g_dir.mem_alloc = allocate;
-    g_dir.mem_map = map;
-    assert(direct_alloc() == (fail ? -1 : 0));
-    assert(direct_alloc() == (fail ? -1 : 0));
-    assert(step == (fail ? fail : 6));
-    if (fail) return 0;
-    for (int i = 0; i < DIRECT_BUFS; ++i) assert(g_dir.desc[i] && g_dir.va[i]);
-    const uint64_t periods[] = { 9967, 9992, 10000, 16667, 16683 };
-    for (unsigned i = 0; i < sizeof periods / sizeof periods[0]; i++) {
-        uint64_t period = periods[i], last = 0;
-        int count = 0;
-        for (int j = 0; j < 600; j++) {
-            uint64_t now = 1000000 + j * period + (j % 3) * 400;
-            if (hud_due(period, last, now)) { last = now; ++count; }
-        }
-        assert(count == (i < 3 ? 300 : 600));
-    }
-    assert(!hud_due(9967, 1000000, 1011000));
-    assert(hud_due(9967, 1000000, 1019800));
-    assert(hud_due(9967, 1000000, 1030000));
-    assert(hud_due(16683, 1000000, 1010000));
-    assert(hud_due(9967, 0, 1000));
+int main(void) {
+    test_codec();
+    test_tint();
+    test_overlay_lifecycle();
     test_osd();
     test_osd_bounds();
     test_overlay();
@@ -254,6 +233,5 @@ int main(int argc, char **argv) {
     }
     assert(hud_priority_value("HUD") && hud_priority_value(""));
     assert(!hud_priority_value("DVR") && !hud_priority_value("VIDEO"));
-    test_panel();
     return 0;
 }

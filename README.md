@@ -96,83 +96,59 @@ within that interval. After three seconds without OSD writes the entire canvas e
 including in Head mode. An unavailable battery or throttle shows dashes unless a local
 RC throttle reading is available.
 
-**Direct GFX1 presentation:** the HUD renders and pushes a straight-alpha
-960x1080 BGRA card to the display's GFX1 plane (below the stock UI's GFX0) on selected
-vsyncs, paced with `duss_hal_display_wait_sync_signal` and recycled through the display's
-frame-cycle callback. At 100 Hz the panel thread prepares the next card in a free slot after
-submitting the previous one. It submits only on even VOP 0 VSYNC counts from
-`/proc/display/irq`. A missed deadline leaves the previous card visible. The next
-even wake can submit the prepared card up to five panel periods old. If the
-counter is unavailable, pacing falls back to the elapsed-time gate from 1.16.6.
-This selects a display phase. The recorder's capture phase is unknown.
-The extra wait can increase HUD latency. The debug line `GFX1 even VSync` counts
-successful submissions and their elapsed gaps rounded to panel ticks (1–4, other).
-Age measures time from render start through submission, including the wait for VSYNC.
-At 60 Hz it targets every refresh. The attitude and tape filters retain the panel tick.
-The core.display fallback keeps its original pacing. To own GFX1 the mod stops `dji_arhome` (which keeps
-GFX1 occupied) while the `dji_glasses` process lives and restores it when the process exits
-normally. While it owns GFX1 it leaves a marker in the mod's run directory; the next session
-picks that up, re-adopting the stopped service when the HUD is enabled or restoring it
-immediately when the HUD is disabled or unavailable (this also covers a session stopped by
-`tg stop` or a crash). (Restarting `dji_arhome` live reorders GFX0 under GFX1, so the mod keeps
-it stopped across enable/disable toggles of the HUD.) The card stays below the stock UI (GFX0
-order 2, GFX1 order 1, or order 0 below GFX0 order 1 after a live `dji_arhome` restart) and is
-hidden immediately when core.display's overlay gate says the UI is busy (menus, dialogs,
-popups, quick bar, app lease). If the HAL handle, GFX1 or `dji_arhome` is unavailable, the
-mod falls back to the official `core.display` overlay card (`run/display/overlay`, one card
-per UI frame). Eight consecutive sync or push failures also trigger fallback. A partially
-allocated GFX1 buffer pool is quarantined until process restart. The fallback scans only
-the current and previous 16-pixel blocks after the first full publication.
+### Overlay and CPU priority
 
-ARM64 NEON accelerates translucent spans, vertical strokes and coverage calculations for
-oblique strokes. Overlapping pixels retain scalar source-over blending. Other targets use
-the scalar renderer. The GFX1 buffer and copy path are unchanged.
+The HUD uses the single shared `core.display` overlay. A worker renders into a reusable
+960×1080 BGRA buffer, tracks 16-pixel blocks and premultiplies changed pixels on publication.
+ARM64 NEON accelerates spans and stroke coverage. The first frame is published when attitude
+arrives. Later updates follow the DJI UI frame counter, with a 250 ms retry if it stalls.
+The panel clock drives the filters. Display and recording cadence depend on DJI's compositor.
 
-**CPU Priority** changes live. DVR runs the panel and worker under
-SCHED_OTHER at nice +2. HUD (default) restores the original direct panel settings from
-1.16.2 (SCHED_FIFO priority 10, nice -3) and uses SCHED_OTHER at nice 0 for
-the worker and fallback overlay. FIFO may reduce recording smoothness under
-load. Both modes keep the same VSync pacing and leave DJI threads untouched.
-The log shows the requested and actual scheduling parameters at startup and
-when the selection changes.
+The worker requests normal scheduling (SCHED_OTHER). HUD defaults to nice 0. DVR requests
+nice +2 to yield more CPU time under load. Switching is live and a denied request is logged
+with the actual policy and priority. The mod leaves DJI encoder scheduling unchanged.
 
-The debug line beginning with `GFX1 mean us` gives average draw, copy and sync+push
-times in microseconds and the number of frames exceeding the HUD budget (two panel periods at 100 Hz, one otherwise). It excludes
-the wait for vsync. Intentional pacing skips do not count as busy buffers. Skipped frames and HAL errors are cumulative for the session.
+### Diagnostics
 
-In the logs, `output: direct GFX1 plane 6, 960x1080 at 480,0, vsync-paced` (or the fallback
-`output: direct GFX1 unavailable; using core.display overlay`) shows the active path, and
-`panel clock` reports the refresh period the filter is using. The debug attitude line ends with
-`direct pushed/popped/dropped`: pushed counts frames handed to GFX1, popped counts frames the
-display released through the frame-cycle callback, and dropped counts late recycled buffers
-(0 when keeping up with every panel frame). It also reports the parsed OSD tape readouts
-(`OSD spd … alt … hdg …`), with `-` for an element that is missing or shows dashes (for
-example GPS speed before a GPS fix).
+Enable debug logging and compare the following lines over the same flight segment.
+
+- **overlay Hz** reports distinct attitude timestamps observed by the worker, UI frame
+  counter increments, renders and changed publications per second. Skipped counts additional
+  UI ticks between worker observations during active rendering. Idle counts timer retries.
+  Busy counts unsuccessful attempts to acquire the overlay.
+- **overlay us** reports mean draw and copy times, mean and maximum sample age when
+  processing finishes, mean dirty bounding rectangle as a percentage of the card (zero
+  for unchanged renders), and worker CPU as a percentage of one core.
+- **HUD initialization** measures startup with the HUD enabled. **overlay release**
+  measures time from a stop request until the worker has released its resources.
+  A Head mode hub handshake can delay cleanup. Switching sources or disabling the HUD
+  requests a stop asynchronously, so the configuration callback can return immediately.
+
+Publication does not confirm that a particular frame reached the panel or DVR. Check
+the recording separately for repeats and gaps. Measuring composition time and consumed
+frames requires instrumentation in TinkerGlass.
 
 ## Safety notes
 
-- The mod writes only under `/data/tinkerglass/run/evan_zubov_hud/` (status and the
-  `gfx1.owned` marker, the latter via tmp + fsync + rename) and the `core.display` overlay
-  file under `run/display/` used by the official display API. It never writes `/vendor`,
-  `/system`, `/dev/mem` or stock DJI files and never remounts anything.
-- To free GFX1 it stops `dji_arhome` through the existing `dji.arhome_service` property (the
-  same mechanism PC Display uses). The ownership marker is written atomically before the
-  stop; a failed setup restores the service immediately. An already stopped service is left
-  unchanged. The destructor restores it on normal exit, and the next session restores or
-  re-adopts it from the marker after `tg stop` or a crash.
-- It adds `ion` to `dji_glasses`' own HAL device table inside `duss_hal_initialize` and
-  captures the display/ion handles in `duss_hal_device_open`; it never calls
-  `duss_hal_initialize` itself and uses no raw kernel memory or direct VOP register writes.
-- Interposed symbols are `DisplayPortProcess` (reads the FC OSD canvas; optionally forwards
-  a blanked copy for Hide OSD Sources), the HAL initialize/open wrappers, and the OSD tint
-  hooks `EwLoadResource` / `DuDisplayPortView_onConfigChanged` / `DuDisplayPortView__Done`.
-  Real symbols are resolved lazily. `DisplayPortProcess` bypasses all parsing and filtering
-  in processes where `tg_mod_init` was never called.
-- `Head` attitude mode subscribes to the hub IMU topic through `core.hub` and closes the
-  socket on exit; aircraft mode does not touch the hub.
-- Every direct-plane failure (missing HAL handle, GFX1, `dji_arhome`, font or gate) falls
-  back to the official `core.display` overlay card; `tg stop`/crash falls back to the stock
-  UI through the normal tinkerglass recovery ladder.
+- The mod writes its runtime status and uses the platform overlay file and lock. When
+  another mod owns the overlay, the HUD retries without removing the owner's file.
+  On disable or stale attitude the worker releases its card.
+- Hide OSD Sources filters outgoing DisplayPort writes only for fields the HUD renders.
+  A hidden card or a visibility confirmation older than 150 ms stops suppression.
+  Previously blanked fields return when the flight controller sends them again.
+- The preload hooks DisplayPortProcess and the DJI font functions EwLoadResource,
+  DuDisplayPortView_onConfigChanged and DuDisplayPortView__Done. It does not interpose
+  libc functions, so the build keeps FORTIFY enabled.
+- Head mode subscribes to the IMU through core.hub. Aircraft mode uses the FC OSD.
+
+### Upgrading from a direct-plane build
+
+With the aircraft grounded and motors off, reboot the goggles after upgrading. Earlier
+versions could leave dji_arhome stopped for the current session. This version ignores
+a stale gfx1.owned marker and never changes DJI service properties. A normal reboot
+lets DJI initialize its own services. Check both eyepieces, menus, Album and FC OSD
+before flight. If the stock display remains abnormal, disable the mod and restore
+stock operation before further testing.
 
 ## Requirements
 
@@ -185,7 +161,7 @@ example GPS speed before a GPS fix).
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `enabled` | bool | `true` | Show the HUD. |
-| `priority` | enum | `HUD` | CPU Priority. Choose `HUD` for real-time drawing or `DVR` to favour recording. |
+| `priority` | enum | `HUD` | CPU Priority. Use `HUD` for nice 0 or `DVR` for nice +2 on the overlay worker. |
 | `hide_sources` | bool | `true` | Hide the FC's own pitch, roll, throttle, heading, altitude and speed OSD elements so only the HUD shows them; battery voltage stays visible. |
 | `color` | enum | `white` | Flight-OSD and HUD tint: `green` (`#38FF7A`), `orange` (`#FF9A28`), `white`. |
 | `source` | enum | `Aircraft` | `Aircraft` = FC OSD pitch/roll; `Head` = goggles IMU. |
@@ -201,8 +177,9 @@ example GPS speed before a GPS fix).
 ## Building and testing locally
 
 Run `node test/run.mjs <path-to-tinkerglass>` from this checkout with GCC and pthreads.
-The host test compiles selected production functions, mocks HAL memory failures and
-compares the sparse overlay writer with the SDK pixel for pixel.
+Host tests cover overlay ownership, visibility, worker restarts, telemetry, font decoding and
+pixel parity with the SDK. Run `node test/layers.mjs` for renderer comparisons. Set
+`HUD_SANITIZE=1` with a supported Clang toolchain to enable ASan and UBSan.
 
 Place this checkout under `mods-external/` in a
 [tinkerglass platform checkout](https://github.com/tinkerglass-org/tinkerglass) (requires

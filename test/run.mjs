@@ -17,40 +17,38 @@ function section(begin, end) {
 }
 const code = [
     section("#define CARD_W", "#define CARD_X"),
+    section("#define STALL_MS", "#define OE_MIN_CUTOFF"),
+    section("static int overlay_due(", "static void run_session("),
     section("#define STALE_US", "#define RETRY_MS"),
     section("enum { SPEED_UNIT_KMH", "/* Smoothed tape"),
     section("/* The message as dji_glasses", "/* Wake on new samples"),
     section("#define OSD_FWD_MAX", "/* Exported, and named after DJI"),
-    section("#define ALT_VEL_TAU_S", "/* ---- direct GFX1"),
+    section("#define ALT_VEL_TAU_S", "/* ---- Filter state"),
     section("enum { TINT_GREEN", "static volatile int g_tint"),
     section("typedef struct {                        /* ewextbmp.h XBmpFrameRes", "static void tint_stock_resolve(void)"),
     section("static int tint_build_atlas(", '__attribute__((visibility("default"))) void *EwLoadResource'),
-    section("typedef struct __attribute__((packed)) {\n    uint8_t enable", "static pthread_mutex_t g_dir_mu"),
     section("static int hud_priority_value(", "static int hud_priority_mode("),
-    section("static unsigned hud_divisor(", "static int hud_irq_read("),
-    section("static int direct_alloc(", "/* dji_arhome's live"),
-    section("static void overlay_write(", "static void overlay_end(")
+    section("static unsigned overlay_write(", "static void overlay_end(")
 ].join("\n");
 const dir = mkdtempSync(join(tmpdir(), "tg-hud-"));
 try {
-    writeFileSync(join(dir, "hal.inc"), section("typedef struct { const char *name; void *attach", '__attribute__((visibility("default")))\nint duss_hal_device_open'));
     writeFileSync(join(dir, "hud.inc"), code);
-    writeFileSync(join(dir, "panel.inc"), [
-        section("static pthread_mutex_t g_dir_mu", "static pthread_t g_panel_thread"),
-        section("static volatile int g_direct_active", "static void report_times("),
-        section("static int hud_irq_read(", "static int direct_start(void) {")
+    writeFileSync(join(dir, "overlay.inc"), [
+        section("static void overlay_end(", "static uint64_t now_us("),
+        section("static void ui_vis_poll(", "static int g_priority_hud"),
+        section("static void *worker(", "/* ---- OSD colour:")
     ].join("\n"));
     const exe = join(dir, "test.exe");
     execFileSync(process.env.CC || "gcc", [...sanitize, "-O2", "-std=gnu11", "-pthread", "-I", dir,
         "-I", join(root, "gen"), "-I", resolve(process.argv[2] || "../tinkerglass", "device/sdk"),
         join(root, "test", "hud.c"), "-lm", "-o", exe], { stdio: "inherit" });
-    for (let i = 0; i <= 6; ++i) execFileSync(exe, [String(i)], { stdio: "inherit" });
+    execFileSync(exe, [], { stdio: "inherit" });
     const elfExe = join(dir, "tint_elf_test.exe");
     execFileSync(process.env.CC || "gcc", [...sanitize, "-O2", "-std=gnu11",
         "-I", join(root, "test", "elf_stub"), "-I", root,
         join(root, "test", "tint_elf_test.c"), "-o", elfExe], { stdio: "inherit" });
     execFileSync(elfExe, [], { stdio: "inherit" });
-    console.log("PASS: HAL table guards, LZW, font atlas extents, ELF symbol bounds, OSD bounds, even VSync, panel transitions, HUD cadence, telemetry, source masking, altitude, overlay parity and GFX1 allocation/map failures");
+    console.log("PASS: LZW, font atlas extents, ELF bounds, OSD masking, overlay cadence, parity, ownership, visibility and worker restart");
 } finally {
     rmSync(dir, { recursive: true, force: true });
 }

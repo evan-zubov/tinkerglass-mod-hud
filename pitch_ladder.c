@@ -15,8 +15,7 @@
  * moves the horizon up or down, roll turns it the other way, so it is level with the world. Yaw is
  * ignored.
  *
- * Render straight-alpha BGRA into a reusable buffer. GFX1 blends it directly.
- * The core.display fallback premultiplies changed pixels on publication.
+ * Render straight-alpha BGRA into a reusable buffer. The core.display overlay premultiplies changed pixels on publication.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -35,7 +34,6 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
-#include <sys/system_properties.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -53,8 +51,7 @@ TG_MOD("evan_zubov_hud");
 #define CARD_H TG_PITCH_LADDER_OVERLAY_H
 #define CARD_X ((TG_SCREEN_W - CARD_W) / 2)
 #define CARD_Y ((TG_SCREEN_H - CARD_H) / 2)
-#define FRAME_MS TG_PITCH_LADDER_FRAME_MS
-#define STALL_MS 250                     /* UI idle this long: publish one card anyway */
+#define STALL_MS TG_PITCH_LADDER_STALL_MS                     /* UI idle this long: publish one card anyway */
 #define OE_MIN_CUTOFF ((float)TG_PITCH_LADDER_MIN_CUTOFF)   /* Hz: cutoff at rest */
 #define OE_BETA ((float)TG_PITCH_LADDER_BETA)               /* cutoff gain per deg/s */
 #define OE_D_CUTOFF ((float)TG_PITCH_LADDER_D_CUTOFF)       /* Hz: cutoff of the speed estimate */
@@ -81,7 +78,7 @@ static int g_hide_sources = 1;          /* hide duplicated FC OSD sources from D
 enum { SPEED_UNIT_KMH = 0, SPEED_UNIT_MPH, SPEED_UNIT_MS, SPEED_UNIT_FTS, SPEED_UNIT_UNKNOWN };
 enum { ALT_UNIT_M = 0, ALT_UNIT_FT, ALT_UNIT_UNKNOWN };
 static volatile int g_mod_ready;        /* tg_mod_init ran in this process */
-static volatile int g_hud_visible;
+static uint64_t g_visible_us;   /* Last positive observation on the UI thread. */
 enum { HUD_ATT = 1, HUD_SPEED = 2, HUD_ALT = 4, HUD_HDG = 8, HUD_THR = 16, HUD_BATT = 32 };
 static uint64_t g_last_present_us;
 static int g_presented;  /* fields in the last successfully submitted picture */
@@ -141,17 +138,17 @@ static volatile int g_det_queued;
 static void ui_detect(void *arg);
 static int g_worker_source = SRC_AIRCRAFT;
 
-/* Start and stop are ordered by this mutex: tg_mod_changed is the only writer. */
+/* Serialize config requests and the worker handoff between sessions. */
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_t g_thread;
 static int g_running;
 static volatile int g_stop;
+static uint64_t g_stop_us;
 
 /* ---- status file (Home and the mod's page) --------------------------------- */
 
 enum {
     LADDER_OFF, LADDER_NO_HUB, LADDER_WAITING, LADDER_BUSY,
-    LADDER_ACTIVE_AIRCRAFT, LADDER_ACTIVE_HEAD, LADDER_NO_DISPLAY
+    LADDER_ACTIVE_AIRCRAFT, LADDER_ACTIVE_HEAD, LADDER_NO_DISPLAY, LADDER_NO_CARD
 };
 static const struct {
     const char *tone, *value, *detail;
@@ -162,6 +159,7 @@ static const struct {
     [LADDER_BUSY] = { "amber", "Head busy", "DJI is using the head tracker" },
     [LADDER_ACTIVE_AIRCRAFT] = { "green", "On", "Aircraft attitude" },
     [LADDER_ACTIVE_HEAD] = { "green", "On", "Head-referenced horizon" },
+    [LADDER_NO_CARD] = { "amber", "No overlay", "Overlay busy or unavailable" },
     [LADDER_NO_DISPLAY] = { "amber", "No overlay", "core.display is not loaded" },
 };
 static pthread_mutex_t g_status_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -201,7 +199,7 @@ typedef struct {
     int w, h;
 } canvas;
 
-/* Per-row 16-pixel-block occupancy of the current frame (sparse clear and ION copy). */
+/* Per-row 16-pixel-block occupancy of the current frame (sparse clear and overlay updates). */
 #define ROW_BLOCKS ((CARD_W + 15) / 16)
 _Static_assert(ROW_BLOCKS <= 64, "HUD row mask overflow");
 static uint64_t g_row_bits[CARD_H];
@@ -1328,6 +1326,7 @@ static int overlay_begin(void) {
         close(lock_fd);
         return -1;
     }
+    __atomic_store_n(&g_visible_us, 0, __ATOMIC_RELEASE);
     g_ov.lock_fd = lock_fd;
     g_ov.fd = fd;
     g_ov.map = map;
@@ -1337,15 +1336,15 @@ static int overlay_begin(void) {
 
 /* Same one-writer seqlock and premultiplied pixels as tg_popup_write_card.
  * Include the last published footprint to erase pixels that moved away. */
-static void overlay_write(const uint32_t *px) {
+static unsigned overlay_write(const uint32_t *px) {
     static uint64_t previous[CARD_H];
     tg_popup_hdr *h = g_ov.map;
-    if (!h) return;
+    if (!h) return 0;
     uint32_t seq = __atomic_load_n(&h->seq, __ATOMIC_RELAXED);
     if (!seq) {
         tg_popup_write_card(h, px, CARD_W, 0);
         memcpy(previous, g_frame_prev_bits, sizeof previous);
-        return;
+        return CARD_W * CARD_H;
     }
     __atomic_store_n(&h->seq, seq + 1, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
@@ -1381,11 +1380,12 @@ static void overlay_write(const uint32_t *px) {
         if (!seq) seq = 2;
     }
     __atomic_store_n(&h->seq, seq, __ATOMIC_RELEASE);
+    return x1 > x0 ? (unsigned)((x1 - x0) * (y1 - y0)) : 0;
 }
 
 static void overlay_end(void) {
     __atomic_store_n(&g_presented, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_hud_visible, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_visible_us, 0, __ATOMIC_RELEASE);
     if (g_ov.map) {
         munmap(g_ov.map, g_ov.len);
         g_ov.map = NULL;
@@ -1394,8 +1394,8 @@ static void overlay_end(void) {
         close(g_ov.fd);
         g_ov.fd = -1;
     }
-    if (g_ov.path[0]) unlink(g_ov.path);
     if (g_ov.lock_fd >= 0) {
+        unlink(g_ov.path);
         close(g_ov.lock_fd);
         g_ov.lock_fd = -1;
     }
@@ -1776,7 +1776,10 @@ static void osd_blank(uint8_t *d, uint32_t a, uint32_t b) {
  * altitude, speed) in a write-string payload. Battery voltage and all other elements stay. */
 static int osd_filter_write(uint8_t *d, uint32_t len) {
     int shown = __atomic_load_n(&g_presented, __ATOMIC_ACQUIRE);
-    if (!shown || now_us() - __atomic_load_n(&g_last_present_us, __ATOMIC_ACQUIRE) > STALE_US)
+    uint64_t visible = __atomic_load_n(&g_visible_us, __ATOMIC_ACQUIRE);
+    uint64_t now = now_us();
+    if (!shown || !visible || now - visible > 150000u ||
+        now - __atomic_load_n(&g_last_present_us, __ATOMIC_ACQUIRE) > STALE_US)
         return 0;
     int changed = 0;
     for (uint32_t i = 4; i < len; ) {
@@ -2263,176 +2266,25 @@ static float alt_at(const alt_track *a, uint64_t t_us) {
 }
 
 
-/* ---- direct GFX1 output: present the card at the panel's refresh rate --------- */
-
-/* dji_glasses owns GFX0 (the stock UI) on VOP0; GFX1 (plane 6, order 1, below GFX0's order 2)
- * is held by dji_arhome, whose frame is empty in the FPV view. When the HUD runs, dji_arhome is
- * stopped (as PC Display does for its GFX1 panes), the plane is acquired through DJI's HAL and
- * our 960x1080 card is pushed on selected vsyncs with a frame-cycle callback. The official
- * core.display overlay is still kept as a transparent, static gate so `overlay_shown()` gives
- * the same hide-under-menus/lease rules as before. If any of this is unavailable, the worker
- * falls back to the normal core.display overlay card. */
-
-typedef struct { const char *name; void *attach, *detach, *rsv; } hud_hal_dev_t;
-static void *g_hal_display_dev, *g_hal_ion_dev;
-static volatile int g_hal_init_augmented;
-
-/* dji_glasses initialises the HAL with a device table that has the display but not the ion
- * allocator; add the ion entry to a copy of its table before the real initialise runs, so we
- * can allocate GFX1 frames later without re-initialising the HAL (which would reset the
- * display device table and reconfigure the panel). */
-__attribute__((visibility("default")))
-int duss_hal_initialize(hud_hal_dev_t *devs) {
-    static int (*real)(hud_hal_dev_t *);
-    if (!real) real = (int (*)(hud_hal_dev_t *))dlsym(RTLD_NEXT, "duss_hal_initialize");
-    if (!real) return -1;
-    __atomic_store_n(&g_hal_init_augmented, 0, __ATOMIC_RELAXED);
-    if (!devs) return real(devs);
-
-    /* Reserve both the ION slot and a terminator. Forward larger tables in
-     * full. The caller only owns its original slots, even on HAL failure. */
-    hud_hal_dev_t copy[32];
-    size_t n = 0;
-    for (; devs[n].name; ++n) {
-        if (n == sizeof copy / sizeof copy[0] - 2 || strstr(devs[n].name, "ion"))
-            return real(devs);
-    }
-    void *ai = dlsym(RTLD_NEXT, "duss_hal_attach_ion_mem");
-    void *di = dlsym(RTLD_NEXT, "duss_hal_detach_ion_mem");
-    if (!ai) ai = dlsym(RTLD_DEFAULT, "duss_hal_attach_ion_mem");
-    if (!di) di = dlsym(RTLD_DEFAULT, "duss_hal_detach_ion_mem");
-    if (!ai || !di) return real(devs);
-
-    memcpy(copy, devs, n * sizeof copy[0]);
-    copy[n] = (hud_hal_dev_t){ "/dev/ion0", ai, di, NULL };
-    copy[n + 1] = (hud_hal_dev_t){0};
-    int r = real(copy);
-    if (r == 0) __atomic_store_n(&g_hal_init_augmented, 1, __ATOMIC_RELAXED);
-    return r;
-}
-
-__attribute__((visibility("default")))
-int duss_hal_device_open(const char *name, void *cfg, void **out) {
-    static int (*real)(const char *, void *, void **);
-    if (!real) real = (int (*)(const char *, void *, void **))dlsym(RTLD_NEXT, "duss_hal_device_open");
-    int r = real ? real(name, cfg, out) : -1;
-    if (r == 0 && out && *out && name) {
-        if (!strcmp(name, "/dev/dji_display")) __atomic_store_n(&g_hal_display_dev, *out, __ATOMIC_RELEASE);
-        else if (strstr(name, "ion")) __atomic_store_n(&g_hal_ion_dev, *out, __ATOMIC_RELEASE);
-    }
-    return r;
-}
-
-typedef struct __attribute__((packed)) {
-    uint8_t enable, glb_alpha_en, pre_blend, pad0;
-    uint32_t glb_alpha_val;
-    uint8_t alg, order, pad1[2];
-    uint32_t pos;
-    int32_t hoffset, voffset;
-} hud_blend_t;
-
-#define DIRECT_PLANE 6
-#define DIRECT_BUFS 3
-#define DIRECT_FRM_SIZE 0x330
-#define DIRECT_FRM_MEM 0x20
-#define DIRECT_FRM_PTS 0x30
-#define DIRECT_FRM_FMT 0x28
-#define DIRECT_FRM_W 0x38
-#define DIRECT_FRM_H 0x3c
-#define DIRECT_FRM_STRIDE 0x40
-#define DIRECT_FRM_LUMA_H 0x4c
-#define DIRECT_FRM_VALID_A 0x50
-#define DIRECT_FRM_PLANES 0xb0
-#define DIRECT_PIXFMT_ARGB8 20015
-
-typedef int (*direct_pop_fn)(void *inst, int8_t plane, void *fb, void *user);
-
-static struct {
-    void *lib;
-    int (*device_open)(const char *, void *, void **);
-    int (*device_start)(void *, void *);
-    int (*mem_alloc)(void *, void **, uint32_t, uint32_t, uint32_t, uint32_t);
-    int (*mem_map)(void *, void **);
-    int (*mem_sync)(void *, uint32_t);
-    int (*display_open)(void *, void **, uint8_t);
-    int (*aquire)(void *, uint8_t, int8_t *);
-    int (*release)(void *, int8_t);
-    int (*register_cb)(void *, int8_t, direct_pop_fn, void *);
-    int (*push_frame)(void *, int8_t, void *);
-    int (*blending_set)(void *, int8_t, void *);
-    int (*wait_sync)(void *);
-    void *ion, *disp;
-    int acquired;
-    int cb_registered;
-    void *desc[DIRECT_BUFS];
-    uint8_t *va[DIRECT_BUFS];
-    uint32_t stride, size;
-    uint8_t *stage;
-    uint64_t stage_bits[CARD_H];
-    uint64_t prev_bits[DIRECT_BUFS][CARD_H];
-    int busy[DIRECT_BUFS];
-    uint32_t seq[DIRECT_BUFS], next_seq;
-    hud_blend_t blend;
-    volatile int pushed, popped, dropped, skipped, errors;
-} g_dir;
-static pthread_mutex_t g_dir_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_dir_cv = PTHREAD_COND_INITIALIZER;
-static pthread_t g_panel_thread;
-static volatile int g_direct_active, g_direct_stop, g_vis_queued;
-static int g_output_failed;
-/* Accumulate on the panel thread and log on the worker, never per pixel. */
-typedef struct {
-    uint64_t draw, copy, submit, frames, late;
-    unsigned gaps[5], phased;
-    uint64_t age_us, max_age_us;
-} frame_times;
-static frame_times g_times;
-
-static void report_times(void) {
-    pthread_mutex_lock(&g_dir_mu);
-    frame_times t = g_times;
-    memset(&g_times, 0, sizeof g_times);
-    pthread_mutex_unlock(&g_dir_mu);
-    if (!t.frames) return;
-    TG_LOG(H, TG_DEBUG, "GFX1 mean us: draw %llu copy %llu sync+push %llu; over budget %llu/%llu; skipped %d errors %d (cumulative)",
-           (unsigned long long)(t.draw / t.frames), (unsigned long long)(t.copy / t.frames),
-           (unsigned long long)(t.submit / t.frames), (unsigned long long)t.late,
-           (unsigned long long)t.frames, __atomic_load_n(&g_dir.skipped, __ATOMIC_RELAXED),
-           __atomic_load_n(&g_dir.errors, __ATOMIC_RELAXED));
-    if (t.phased)
-        TG_LOG(H, TG_DEBUG, "GFX1 even VSync: %u pushes, gaps ~10/20/30/40/other ms: %u/%u/%u/%u/%u, age avg/max %llu/%llu us",
-               t.phased, t.gaps[0], t.gaps[1], t.gaps[2], t.gaps[3], t.gaps[4],
-               (unsigned long long)(t.age_us / t.phased), (unsigned long long)t.max_age_us);
-}
-static volatile int g_arhome_owned;
-static char g_arhome_marker[400];
-
-/* Shared attitude state: worker pushes samples, panel thread samples the filter at vsync. */
-static pthread_mutex_t g_ai_mu = PTHREAD_MUTEX_INITIALIZER;
+/* ---- Filter state owned exclusively by the HUD worker ---- */
 static attitude_interp g_ai;
 static attitude_smooth g_as;
 enum { TAPE_SPEED = 0, TAPE_ALT = 1, TAPE_HDG = 2, TAPE_COUNT = 3 };
 static scalar_track g_tt[TAPE_COUNT];
 static alt_track g_at;
-static volatile int g_feed_ok;
-static volatile uint64_t g_panel_us = 16667u;
-static volatile unsigned long g_render_count;
-
+static int g_vis_queued;
 static telemetry g_view;
 static void tape_state_init(void) {
-    pthread_mutex_lock(&g_ai_mu);
     memset(&g_view, 0, sizeof g_view);
     memset(&g_ai, 0, sizeof g_ai);
     memset(&g_as, 0, sizeof g_as);
     memset(g_tt, 0, sizeof g_tt);
     alt_reset(&g_at);
     g_tt[TAPE_HDG].wrap = 360.f;
-    pthread_mutex_unlock(&g_ai_mu);
 }
 
 /* Publish units and validity with the corresponding filter state. */
 static void update_tapes(telemetry t, uint64_t now) {
-    pthread_mutex_lock(&g_ai_mu);
     int added = t.fields & ~g_view.fields;
     if (t.fields & HUD_SPEED) {
         int reset = (added & HUD_SPEED) || t.speed_unit != g_view.speed_unit;
@@ -2449,21 +2301,17 @@ static void update_tapes(telemetry t, uint64_t now) {
         if ((added & HUD_HDG) || t.hdg != g_view.hdg) scalar_push(&g_tt[TAPE_HDG], t.hdg, now);
     }
     g_view = t;
-    pthread_mutex_unlock(&g_ai_mu);
 }
 
-static void tape_clock_shared(uint64_t period_us, uint64_t t_us) {
-    pthread_mutex_lock(&g_ai_mu);
+static void tape_clock_worker(uint64_t period_us, uint64_t t_us) {
     for (int i = 0; i < TAPE_COUNT; i++)
         if (i != TAPE_ALT && g_tt[i].in.valid) scalar_clock(&g_tt[i], period_us, t_us);
-    pthread_mutex_unlock(&g_ai_mu);
 }
 
 /* Fill the smoothed readouts for one render instant. Raw validity/units come from the OSD
  * parser; the values themselves come from the interpolated + filtered tracks. */
-static void tape_at_shared(uint64_t period_us, uint64_t t_us, tape_view *tv) {
+static void tape_at_worker(uint64_t period_us, uint64_t t_us, tape_view *tv) {
     memset(tv, 0, sizeof *tv);
-    pthread_mutex_lock(&g_ai_mu);
     telemetry t = g_view;
     int sv = t.fields & HUD_SPEED, av = t.fields & HUD_ALT, hv = t.fields & HUD_HDG;
     int sval = t.speed, su = t.speed_unit, hval = t.hdg;
@@ -2486,49 +2334,38 @@ static void tape_at_shared(uint64_t period_us, uint64_t t_us, tape_view *tv) {
         tv->hdg_ok = 1;
         tv->hdg = g_tt[TAPE_HDG].in.valid ? scalar_at(&g_tt[TAPE_HDG], period_us, t_us) : (float)hval;
     }
-    pthread_mutex_unlock(&g_ai_mu);
 }
 
-static void att_push_shared(float pitch, float roll, uint64_t t_us) {
-    pthread_mutex_lock(&g_ai_mu);
+static void att_push_worker(float pitch, float roll, uint64_t t_us) {
     attitude_push(&g_ai, pitch, roll, t_us);
-    pthread_mutex_unlock(&g_ai_mu);
 }
-static void att_reset_shared(void) {
-    pthread_mutex_lock(&g_ai_mu);
+static void att_reset_worker(void) {
     g_ai.valid = 0;
     attitude_smooth_reset(&g_as);
-    pthread_mutex_unlock(&g_ai_mu);
 }
-static void att_clock_shared(uint64_t period_us, uint64_t t_us) {
-    pthread_mutex_lock(&g_ai_mu);
+static void att_clock_worker(uint64_t period_us, uint64_t t_us) {
     if (g_ai.valid) attitude_clock(&g_ai, &g_as, period_us, t_us);
-    pthread_mutex_unlock(&g_ai_mu);
 }
-static int att_at_shared(uint64_t period_us, uint64_t t_us, float *pitch, float *roll) {
+static int att_at_worker(uint64_t period_us, uint64_t t_us, float *pitch, float *roll) {
     int ok = 0;
-    pthread_mutex_lock(&g_ai_mu);
     if (g_ai.valid) {
         attitude_at(&g_ai, &g_as, period_us, t_us, pitch, roll);
         ok = 1;
     }
-    pthread_mutex_unlock(&g_ai_mu);
     return ok;
 }
-static void att_debug_shared(uint64_t period_us, uint64_t t_us, float *pitch, float *roll,
+static void att_debug_worker(uint64_t period_us, uint64_t t_us, float *pitch, float *roll,
                              float *dp, float *dr) {
-    pthread_mutex_lock(&g_ai_mu);
     attitude_at(&g_ai, &g_as, period_us, t_us, pitch, roll);
     *dp = g_as.d_pitch;
     *dr = g_as.d_roll;
-    pthread_mutex_unlock(&g_ai_mu);
 }
 
 static int hud_render_current(uint32_t *px, float pitch, float roll, uint64_t period_us, uint64_t t_us,
                                uint64_t *clear_bits) {
     tape_view tv;
-    tape_at_shared(period_us, t_us, &tv);
-    int src = __atomic_load_n(&g_source, __ATOMIC_RELAXED);
+    tape_at_worker(period_us, t_us, &tv);
+    int src = g_worker_source;
     int angle = src == SRC_AIRCRAFT ? __atomic_load_n(&g_angle, __ATOMIC_RELAXED) : 0;
     int gauges = __atomic_load_n(&g_gauges, __ATOMIC_RELAXED);
     render(px, pitch, roll, __atomic_load_n(&g_proj, __ATOMIC_RELAXED), angle,
@@ -2541,359 +2378,14 @@ static int hud_render_current(uint32_t *px, float pitch, float roll, uint64_t pe
            (gauges && tv.thr >= 0 ? HUD_THR : 0);
 }
 
-static int prop_is(const char *name, const char *want) {
-    char v[PROP_VALUE_MAX];
-    return __system_property_get(name, v) > 0 && !strcmp(v, want);
-}
-
-static void arhome_marker_path(void) {
-    if (g_arhome_marker[0] || !H) return;
-    char run[300];
-    if (H->path(TG_PATH_KIND_RUN, NULL, run, sizeof run) > 0)
-        snprintf(g_arhome_marker, sizeof g_arhome_marker, "%s/gfx1.owned", run);
-}
-
-static int wait_prop(const char *name, const char *want, int tries) {
-    for (int i = 0; i < tries; i++) {
-        if (prop_is(name, want)) return 0;
-        usleep(100000);
-    }
-    return prop_is(name, want) ? 0 : -1;
-}
-
-/* The marker says "this session stopped dji_arhome for GFX1 and must restore it". Write it
- * atomically before touching the service, so a crash at any point leaves that intent on disk. */
-static int arhome_marker_write(void) {
-    arhome_marker_path();
-    if (!g_arhome_marker[0]) return -1;
-    char tmp[420];
-    snprintf(tmp, sizeof tmp, "%s.tmp", g_arhome_marker);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0) {
-        if (H) TG_LOG(H, TG_WARN, "direct plane: cannot write %s: %s", tmp, strerror(errno));
-        return -1;
-    }
-    static const char note[] = "owned\n";
-    ssize_t wr = write(fd, note, sizeof note - 1);
-    int ok = wr == (ssize_t)(sizeof note - 1) && fsync(fd) == 0;
-    if (close(fd) != 0) ok = 0;
-    if (!ok || rename(tmp, g_arhome_marker) != 0) {
-        if (H) TG_LOG(H, TG_WARN, "direct plane: cannot write %s: %s", g_arhome_marker, strerror(errno));
-        unlink(tmp);
-        return -1;
-    }
-    char parent[420];
-    snprintf(parent, sizeof parent, "%s", g_arhome_marker);
-    char *slash = strrchr(parent, '/');
-    if (slash) {
-        *slash = 0;
-        int dfd = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (dfd >= 0) { fsync(dfd); close(dfd); }
-    }
-    return 0;
-}
-
-/* Stop dji_arhome so GFX1 is free. Mirrors PC Display's rules: leave it untouched if it was
- * already stopped; when we stop it, record the intent first so a later session can restore it. */
-static volatile int g_arhome_stopped_by_us;
-static int arhome_take(void) {
-    arhome_marker_path();
-    if (prop_is("init.svc.dji_arhome", "stopped") && prop_is("dji.arhome_service", "0")) return 0;
-    if (!prop_is("dji.arhome_service", "1") || !prop_is("init.svc.dji_arhome", "running")) return -1;
-    if (arhome_marker_write() != 0) return -1;
-    if (__system_property_set("dji.arhome_service", "0") != 0) {
-        unlink(g_arhome_marker);
-        return -1;
-    }
-    if (wait_prop("init.svc.dji_arhome", "stopped", 50) != 0) {
-        __system_property_set("dji.arhome_service", "1");
-        unlink(g_arhome_marker);
-        return -1;
-    }
-    __atomic_store_n(&g_arhome_stopped_by_us, 1, __ATOMIC_RELAXED);
-    return 0;
-}
-
-static void arhome_claim(void) {
-    int stopped = __atomic_load_n(&g_arhome_stopped_by_us, __ATOMIC_RELAXED);
-    int owned = __atomic_load_n(&g_arhome_owned, __ATOMIC_RELAXED);
-    if (stopped) __atomic_store_n(&g_arhome_owned, 1, __ATOMIC_RELAXED);
-    if (stopped || owned) TG_LOG(H, TG_INFO, "direct plane: dji_arhome released GFX1");
-    else TG_LOG(H, TG_INFO, "direct plane: GFX1 free (dji_arhome was already stopped)");
-}
-
-static void arhome_give(void) {
-    int owned = __atomic_exchange_n(&g_arhome_owned, 0, __ATOMIC_ACQ_REL);
-    int stopped = __atomic_exchange_n(&g_arhome_stopped_by_us, 0, __ATOMIC_ACQ_REL);
-    if (!owned && !stopped) return;
-    int ok = __system_property_set("dji.arhome_service", "1") == 0 &&
-             wait_prop("init.svc.dji_arhome", "running", 50) == 0;
-    if (ok) {
-        if ((owned || stopped) && g_arhome_marker[0]) unlink(g_arhome_marker);
-        TG_LOG(H, TG_INFO, "direct plane: dji_arhome restored");
-    } else {
-        TG_LOG(H, TG_WARN, "direct plane: could not restore dji_arhome");
-    }
-}
-
-/* A marker left by a crashed dji_glasses session means dji_arhome was stopped for GFX1. If this
- * session will use GFX1, adopt that ownership (the destructor restores it on exit); otherwise
- * give dji_arhome back right away. */
-static void arhome_recover(int will_use_gfx1) {
-    arhome_marker_path();
-    if (!g_arhome_marker[0] || access(g_arhome_marker, F_OK) != 0) return;
-    int stopped = prop_is("init.svc.dji_arhome", "stopped") && prop_is("dji.arhome_service", "0");
-    if (will_use_gfx1 && stopped) {
-        __atomic_store_n(&g_arhome_owned, 1, __ATOMIC_RELAXED);
-        TG_LOG(H, TG_INFO, "direct plane: resuming GFX1 ownership from a previous session");
-        return;
-    }
-    if (!(prop_is("init.svc.dji_arhome", "running") && prop_is("dji.arhome_service", "1"))) {
-        if (__system_property_set("dji.arhome_service", "1") == 0)
-            wait_prop("init.svc.dji_arhome", "running", 50);
-    }
-    int running = prop_is("init.svc.dji_arhome", "running") && prop_is("dji.arhome_service", "1");
-    if (running) unlink(g_arhome_marker);
-    TG_LOG(H, running ? TG_INFO : TG_WARN, "direct plane: dji_arhome %s from a previous session",
-           running ? "restored" : "could not be restored");
-}
-__attribute__((destructor)) static void hud_fini(void) {
-    arhome_give();
-}
-
-static int direct_pop(void *inst, int8_t plane, void *fb, void *user) {
-    (void)inst; (void)plane; (void)user;
-    pthread_mutex_lock(&g_dir_mu);
-    int found = -1;
-    for (int i = 0; i < DIRECT_BUFS; i++) if (g_dir.desc[i] == fb && g_dir.busy[i]) { found = i; break; }
-    if (found >= 0) {
-        uint32_t seq = g_dir.seq[found];
-        g_dir.busy[found] = 0;
-        __atomic_add_fetch(&g_dir.popped, 1, __ATOMIC_RELAXED);
-        for (int i = 0; i < DIRECT_BUFS; i++)
-            if (g_dir.busy[i] && (int32_t)(g_dir.seq[i] - seq) < 0) {
-                g_dir.busy[i] = 0;
-                __atomic_add_fetch(&g_dir.dropped, 1, __ATOMIC_RELAXED);
-            }
-    } else {
-        __atomic_add_fetch(&g_dir.dropped, 1, __ATOMIC_RELAXED);
-    }
-    pthread_mutex_unlock(&g_dir_mu);
-    return 0;
-}
-
-static int direct_load(void) {
-    if (g_dir.lib) return 0;
-    void *lib = dlopen("libduml_hal.so", RTLD_NOW | RTLD_GLOBAL);
-    if (!lib) { TG_LOG(H, TG_WARN, "direct plane: dlopen libduml_hal.so: %s", dlerror()); return -1; }
-#define DL(f, n) do { *(void **)&g_dir.f = dlsym(lib, n); \
-        if (!g_dir.f) { TG_LOG(H, TG_WARN, "direct plane: missing %s", n); return -1; } } while (0)
-    DL(device_open, "duss_hal_device_open");
-    *(void **)&g_dir.device_start = dlsym(lib, "duss_hal_device_start");
-    DL(mem_alloc, "duss_hal_mem_alloc");
-    DL(mem_map, "duss_hal_mem_map");
-    *(void **)&g_dir.mem_sync = dlsym(lib, "duss_hal_mem_sync");
-    DL(display_open, "duss_hal_display_open");
-    DL(aquire, "duss_hal_display_aquire_plane");
-    DL(release, "duss_hal_display_release_plane");
-    DL(register_cb, "duss_hal_display_register_frame_cycle_callback");
-    DL(push_frame, "duss_hal_display_push_frame");
-    DL(blending_set, "duss_hal_display_plane_blending_set");
-    *(void **)&g_dir.wait_sync = dlsym(lib, "duss_hal_display_wait_sync_signal");
-#undef DL
-    memset(&g_dir.blend, 0, sizeof g_dir.blend);
-    g_dir.blend.enable = 1;
-    g_dir.blend.glb_alpha_en = 0;        /* per-pixel alpha (straight; VOP multiplies) */
-    g_dir.blend.glb_alpha_val = 255;
-    g_dir.blend.alg = 0;
-    g_dir.blend.order = 1;               /* below GFX0 (order 2) */
-    g_dir.blend.hoffset = CARD_X;
-    g_dir.blend.voffset = CARD_Y;
-    g_dir.lib = lib;
-    return 0;
-}
-
-static int direct_alloc(void) {
-    /* HAL memory is process-owned. Never retry a partial pool without a
-     * matching unmap/free API, or expose those slots to the panel thread. */
-    static int pool_state; /* 0 untried, -1 incomplete, 1 ready */
-    if (pool_state) return pool_state > 0 ? 0 : -1;
-    void *ion = __atomic_load_n(&g_hal_ion_dev, __ATOMIC_ACQUIRE);
-    if (!ion) {
-        uint32_t zero = 0;
-        int r = g_dir.device_open("/dev/ion0", &zero, &ion);
-        if (r != 0 || !ion) {
-            TG_LOG(H, TG_WARN, "direct plane: ion device unavailable (%d, augmented=%d)", r,
-                   __atomic_load_n(&g_hal_init_augmented, __ATOMIC_RELAXED));
-            return -1;
-        }
-        if (g_dir.device_start) g_dir.device_start(ion, &zero);
-        __atomic_store_n(&g_hal_ion_dev, ion, __ATOMIC_RELEASE);
-    }
-    g_dir.ion = ion;
-    g_dir.stride = (uint32_t)((CARD_W * 4 + 255) & ~255);
-    g_dir.size = g_dir.stride * (uint32_t)CARD_H;
-    if (!g_dir.stage && !(g_dir.stage = calloc(1, g_dir.size))) return -1;
-    pool_state = -1;
-    for (int i = 0; i < DIRECT_BUFS; i++) {
-        void *f = calloc(1, DIRECT_FRM_SIZE);
-        if (!f) return -1;
-        void *mem = NULL, *va = NULL;
-        if (g_dir.mem_alloc(ion, &mem, g_dir.size, 0x80, 0, 0) != 0) {
-            TG_LOG(H, TG_WARN, "direct plane: frame %d allocation failed", i);
-            free(f);
-            return -1;
-        }
-        *(void **)((uint8_t *)f + DIRECT_FRM_MEM) = mem;
-        if ((g_dir.mem_map && g_dir.mem_map(mem, &va) != 0) || !va) {
-            TG_LOG(H, TG_WARN, "direct plane: frame %d map failed", i);
-            free(f);
-            return -1;
-        }
-        memset(va, 0, g_dir.size);          /* start fully transparent */
-        memset(g_dir.prev_bits[i], 0, sizeof g_dir.prev_bits[i]);
-        *(uint32_t *)((uint8_t *)f + DIRECT_FRM_FMT) = DIRECT_PIXFMT_ARGB8;
-        *(uint32_t *)((uint8_t *)f + DIRECT_FRM_W) = CARD_W;
-        *(uint32_t *)((uint8_t *)f + DIRECT_FRM_H) = CARD_H;
-        *(uint32_t *)((uint8_t *)f + DIRECT_FRM_STRIDE) = g_dir.stride;
-        *(uint32_t *)((uint8_t *)f + DIRECT_FRM_LUMA_H) = CARD_H;
-        *(uint32_t *)((uint8_t *)f + DIRECT_FRM_VALID_A) = g_dir.size;
-        *(uint32_t *)((uint8_t *)f + DIRECT_FRM_PLANES) = 1;
-        g_dir.desc[i] = f;
-        g_dir.va[i] = va;
-    }
-    pool_state = 1;
-    return 0;
-}
-
-/* dji_arhome's live restart (after restoring it on disable) leaves GFX0 at order 1 instead of
- * the stock order 2. Read the current order so our GFX1 card stays below the stock UI:
- * order 1 below GFX0 order 2 normally, order 0 below GFX0 order 1 in that case. */
-static int current_gfx0_order(void) {
-    FILE *f = fopen("/proc/display/status", "r");
-    if (!f) return -1;
-    char line[256];
-    int order = -1;
-    while (fgets(line, sizeof line, f)) {
-        if (!strstr(line, "plane 5") || !strstr(line, "gfx0")) continue;
-        char *p = strstr(line, "order");
-        if (p && sscanf(p, "order %d", &order) != 1) order = -1;
-        break;
-    }
-    fclose(f);
-    return order;
-}
-
-static int direct_acquire(void) {
-    int8_t pl = DIRECT_PLANE;
-    int r = g_dir.aquire(g_dir.disp, 6, &pl);
-    if (r || pl != DIRECT_PLANE) {
-        TG_LOG(H, TG_WARN, "direct plane: acquire GFX1 failed (%d, plane %d)", r, (int)pl);
-        if (r == 0) g_dir.release(g_dir.disp, pl);
-        return -1;
-    }
-    g_dir.acquired = 1;
-    int gfx0_order = current_gfx0_order();
-    g_dir.blend.order = gfx0_order == 1 ? 0 : 1;
-    g_dir.blend.enable = 1;
-    r = g_dir.blending_set(g_dir.disp, DIRECT_PLANE, &g_dir.blend);
-    TG_LOG(H, TG_INFO, "direct plane: GFX1 order %d (GFX0 order %d)", (int)g_dir.blend.order, gfx0_order);
-    if (r) {
-        TG_LOG(H, TG_WARN, "direct plane: blending_set failed (%d)", r);
-        g_dir.release(g_dir.disp, DIRECT_PLANE);
-        g_dir.acquired = 0;
-        return -1;
-    }
-    r = g_dir.register_cb(g_dir.disp, DIRECT_PLANE, direct_pop, NULL);
-    if (r) {
-        TG_LOG(H, TG_WARN, "direct plane: frame-cycle callback failed (%d)", r);
-        g_dir.release(g_dir.disp, DIRECT_PLANE);
-        g_dir.acquired = 0;
-        return -1;
-    }
-    g_dir.cb_registered = 1;
-    pthread_mutex_lock(&g_dir_mu);
-    for (int i = 0; i < DIRECT_BUFS; i++) { g_dir.busy[i] = 0; g_dir.seq[i] = 0; }
-    g_dir.next_seq = 1;
-    pthread_mutex_unlock(&g_dir_mu);
-    __atomic_store_n(&g_dir.pushed, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_dir.popped, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_dir.dropped, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_dir.skipped, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_dir.errors, 0, __ATOMIC_RELAXED);
-    return 0;
-}
-
-static void direct_release(void) {
-    if (!g_dir.acquired) return;
-    for (int i = 0; i < 50; i++) {
-        pthread_mutex_lock(&g_dir_mu);
-        int busy = 0;
-        for (int k = 0; k < DIRECT_BUFS; k++) busy += g_dir.busy[k];
-        pthread_mutex_unlock(&g_dir_mu);
-        if (!busy) break;
-        usleep(1000);
-    }
-    g_dir.release(g_dir.disp, DIRECT_PLANE);
-    g_dir.acquired = 0;
-}
-
-static void direct_set_enabled(int on) {
-    if (!g_dir.acquired) return;
-    if ((int)g_dir.blend.enable == (on ? 1 : 0)) return;
-    g_dir.blend.enable = on ? 1 : 0;
-    g_dir.blending_set(g_dir.disp, DIRECT_PLANE, &g_dir.blend);
-}
-
-static void wake_panel(void) {
-    pthread_mutex_lock(&g_dir_mu);
-    pthread_cond_signal(&g_dir_cv);
-    pthread_mutex_unlock(&g_dir_mu);
-}
-
 static void ui_vis_poll(void *arg) {
     (void)arg;
     int shown = D && D->overlay_shown() && !D->gui_hidden();
-    if (__atomic_exchange_n(&g_hud_visible, shown, __ATOMIC_ACQ_REL) != shown) wake_panel();
+    __atomic_store_n(&g_visible_us, shown ? now_us() : 0, __ATOMIC_RELEASE);
     if (!shown) __atomic_store_n(&g_presented, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_vis_queued, 0, __ATOMIC_RELEASE);
 }
 
-static int overlay_gate_begin(void) {
-    if (overlay_begin() != 0) return -1;
-    if (!g_frame) return -1;
-    memset(g_frame, 0, (size_t)CARD_W * (size_t)CARD_H * 4u);
-    memset(g_frame_prev_bits, 0, sizeof g_frame_prev_bits);
-    overlay_write(g_frame);             /* static transparent gate for overlay_shown() */
-    return 0;
-}
-
-static void direct_copy_frame(int slot) {
-    const uint8_t *src = g_dir.stage;
-    uint8_t *dst = g_dir.va[slot];
-    for (int y = 0; y < CARD_H; y++) {
-        uint64_t nb = g_row_bits[y];
-        uint64_t bits = nb | g_dir.prev_bits[slot][y];
-        while (bits) {
-            int b = __builtin_ctzll(bits);
-            uint64_t run = bits >> b;
-            int len = (run == ~0ULL) ? 64 : __builtin_ctzll(~run);
-            uint64_t mask = (len == 64) ? ~0ULL : ((1ULL << len) - 1ULL);
-            int x0 = b * 16, x1 = (b + len) * 16;
-            if (x1 > CARD_W) x1 = CARD_W;
-            if (x1 > x0) {
-                memcpy(dst + (size_t)y * g_dir.stride + (size_t)x0 * 4u,
-                       src + (size_t)y * CARD_W * 4u + (size_t)x0 * 4u,
-                       (size_t)(x1 - x0) * 4u);
-            }
-            bits &= ~(mask << b);
-        }
-        g_dir.prev_bits[slot][y] = nb;
-    }
-}
-
-/* Only the direct panel thread used FIFO in 1.16.2. The worker stays
- * under normal scheduling, including when rendering the fallback overlay. */
 static int g_priority_hud = 1;
 
 static int hud_priority_value(const char *value) {
@@ -2904,12 +2396,11 @@ static int hud_priority_mode(void) {
     return __atomic_load_n(&g_priority_hud, __ATOMIC_ACQUIRE);
 }
 
-static void hud_thread_priority(const char *role, int panel, int hud) {
+static void hud_thread_priority(const char *role, int hud) {
     const pid_t tid = (pid_t)syscall(__NR_gettid);
-    const int fifo = panel && hud;
-    const int target_nice = fifo ? -3 : (hud ? 0 : 2);
-    const int target_policy = fifo ? SCHED_FIFO : SCHED_OTHER;
-    const struct sched_param target = { .sched_priority = fifo ? 10 : 0 };
+    const int target_nice = hud ? 0 : 2;
+    const int target_policy = SCHED_OTHER;
+    const struct sched_param target = { .sched_priority = 0 };
     int err = pthread_setschedparam(pthread_self(), target_policy, &target);
     if (err) TG_LOG(H, TG_WARN, "%s: scheduler change failed (%d)", role, err);
     if (setpriority(PRIO_PROCESS, (id_t)tid, target_nice) != 0) {
@@ -2925,319 +2416,67 @@ static void hud_thread_priority(const char *role, int panel, int hud) {
              got_rt && actual.sched_priority == target.sched_priority;
     TG_LOG(H, ok ? TG_INFO : TG_WARN, "%s: tid=%d policy=%d nice=%d rt=%d mode=%s target=%s/%d nice=%+d",
            role, (int)tid, policy, nice_value, actual.sched_priority, hud ? "HUD" : "DVR",
-           fifo ? "FIFO" : "OTHER", target.sched_priority, target_nice);
-}
-
-/* Only halve the 100 Hz mode (including 100.08 and 100.33 Hz). */
-static unsigned hud_divisor(uint64_t period_us) {
-    return period_us >= 9500 && period_us <= 10500 ? 2u : 1u;
-}
-
-/* Called after vsync. Round elapsed time to the nearest panel tick so a draw
- * that already missed one sync does not incur an extra wait. */
-static int hud_due(uint64_t period_us, uint64_t last_start, uint64_t now) {
-    return hud_divisor(period_us) == 1 || !last_start ||
-           now - last_start >= period_us + period_us / 2;
-}
-
-/* VOP 0's first IRQ column is the hardware VSYNC counter. A missed wake
- * never changes which parity we select. */
-static int hud_irq_parse(const char *text, unsigned *seq) {
-    const char *row = strstr(text, "VOP 0:");
-    return row && sscanf(row, "VOP 0: %u", seq) == 1;
-}
-
-static int hud_even_sync(unsigned seq) { return (seq & 1u) == 0; }
-
-static unsigned hud_gap_bin(uint64_t gap, uint64_t period) {
-    uint64_t ticks = (gap + period / 2) / period;
-    return ticks >= 1 && ticks <= 4 ? (unsigned)ticks - 1 : 4;
-}
-
-static int hud_irq_read(int fd, unsigned *seq) {
-    char text[256];
-    ssize_t n = pread(fd, text, sizeof text - 1, 0);
-    if (n <= 0) return 0;
-    text[n] = 0;
-    return hud_irq_parse(text, seq);
-}
-
-typedef struct {
-    int slot, shown;
-    uint64_t render, drawn, copied, prepared;
-} hud_frame;
-
-static int hud_push(const hud_frame *f, uint64_t period, uint64_t *last_push) {
-    int slot = f->slot, shown = f->shown;
-    uint64_t render_us = f->render, drawn = f->drawn, copied = f->copied;
-    uint64_t before_push = now_us();
-    pthread_mutex_lock(&g_dir_mu);
-    g_dir.busy[slot] = 1;
-    g_dir.seq[slot] = g_dir.next_seq++;
-    pthread_mutex_unlock(&g_dir_mu);
-    int r = g_dir.push_frame(g_dir.disp, DIRECT_PLANE, g_dir.desc[slot]);
-    uint64_t submitted = now_us();
-    pthread_mutex_lock(&g_dir_mu);
-    g_times.draw += drawn - render_us;
-    g_times.copy += copied - drawn;
-    uint64_t submit_us = f->prepared - copied + (submitted - before_push);
-    g_times.submit += submit_us;
-    ++g_times.frames;
-    if (copied - render_us + submit_us > period * hud_divisor(period)) ++g_times.late;
-    if (!r && last_push) {
-        ++g_times.phased;
-        uint64_t age = submitted - render_us;
-        g_times.age_us += age;
-        if (age > g_times.max_age_us) g_times.max_age_us = age;
-        if (*last_push) ++g_times.gaps[hud_gap_bin(submitted - *last_push, period)];
-        *last_push = submitted;
-    }
-    pthread_mutex_unlock(&g_dir_mu);
-    if (r) {
-        pthread_mutex_lock(&g_dir_mu);
-        g_dir.busy[slot] = 0;
-        pthread_mutex_unlock(&g_dir_mu);
-        if (__atomic_add_fetch(&g_dir.errors, 1, __ATOMIC_RELAXED) <= 3)
-            TG_LOG(H, TG_WARN, "direct plane: push_frame failed (%d)", r);
-        __atomic_store_n(&g_presented, 0, __ATOMIC_RELEASE);
-    } else {
-        __atomic_store_n(&g_last_present_us, submitted, __ATOMIC_RELEASE);
-        if (__atomic_load_n(&g_feed_ok, __ATOMIC_RELAXED) &&
-            __atomic_load_n(&g_hud_visible, __ATOMIC_RELAXED))
-            __atomic_store_n(&g_presented, shown, __ATOMIC_RELEASE);
-        __atomic_add_fetch(&g_dir.pushed, 1, __ATOMIC_RELAXED);
-        __atomic_add_fetch(&g_render_count, 1, __ATOMIC_RELAXED);
-        if (__atomic_load_n(&g_dir.pushed, __ATOMIC_RELAXED) == 1)
-            TG_LOG(H, TG_INFO, "direct plane: first frame pushed to GFX1");
-    }
-    return r;
-}
-
-static void *panel_thread(void *arg) {
-    (void)arg;
-    int priority = -1;
-    int plane_on = 0;
-    unsigned push_errors = 0, sync_errors = 0;
-    uint64_t busy_since = 0, last_start = 0, last_push = 0;
-    hud_frame ready = { .slot = -1 };
-    int irq_fd = -1, use_irq = g_dir.wait_sync != NULL;
-    unsigned prev_irq = 0, repeats = 0;
-    int have_irq = 0;
-    while (!__atomic_load_n(&g_direct_stop, __ATOMIC_RELAXED)) {
-        int mode = hud_priority_mode();
-        if (mode != priority) {
-            hud_thread_priority("HUD panel", 1, mode);
-            priority = mode;
-        }
-        int vis = __atomic_load_n(&g_hud_visible, __ATOMIC_RELAXED);
-        int feed = __atomic_load_n(&g_feed_ok, __ATOMIC_RELAXED);
-        if (!vis || !feed) {
-            busy_since = 0;
-            last_start = last_push = 0;
-            ready.slot = -1;
-            have_irq = 0;
-            if (plane_on) { direct_set_enabled(0); plane_on = 0; }
-            pthread_mutex_lock(&g_dir_mu);
-            while (!__atomic_load_n(&g_direct_stop, __ATOMIC_ACQUIRE) &&
-                   hud_priority_mode() == priority &&
-                   (!__atomic_load_n(&g_hud_visible, __ATOMIC_RELAXED) ||
-                    !__atomic_load_n(&g_feed_ok, __ATOMIC_RELAXED)))
-                pthread_cond_wait(&g_dir_cv, &g_dir_mu);
-            pthread_mutex_unlock(&g_dir_mu);
-            continue;
-        }
-        if (!plane_on) {
-            direct_set_enabled(1);
-            plane_on = 1;
-        }
-        int synced = g_dir.wait_sync && g_dir.wait_sync(g_dir.disp) == 0;
-        if (!synced) {
-            if (g_dir.wait_sync) {
-                __atomic_add_fetch(&g_dir.errors, 1, __ATOMIC_RELAXED);
-                if (++sync_errors >= 8) break;
-            }
-            usleep((useconds_t)__atomic_load_n(&g_panel_us, __ATOMIC_RELAXED));
-        } else sync_errors = 0;
-        if (__atomic_load_n(&g_direct_stop, __ATOMIC_RELAXED)) break;
-        if (!__atomic_load_n(&g_hud_visible, __ATOMIC_RELAXED) ||
-            !__atomic_load_n(&g_feed_ok, __ATOMIC_RELAXED)) {
-            ready.slot = -1;
-            last_push = 0;
-            continue;
-        }
-        uint64_t period = __atomic_load_n(&g_panel_us, __ATOMIC_RELAXED);
-        uint64_t sync_us = now_us();
-        int phased = hud_divisor(period) == 2 && use_irq;
-        if (phased) {
-            if (!synced) continue;
-            if (irq_fd < 0) irq_fd = open("/proc/display/irq", O_RDONLY | O_CLOEXEC);
-            unsigned seq;
-            int valid = irq_fd >= 0 && hud_irq_read(irq_fd, &seq);
-            if (valid && have_irq && seq == prev_irq) {
-                if (++repeats < 3) continue;
-                valid = 0;
-            }
-            if (!valid) {
-                TG_LOG(H, TG_WARN, "GFX1 VSync counter unavailable, using elapsed-time pacing");
-                phased = use_irq = 0;
-            } else {
-                have_irq = 1;
-                prev_irq = seq;
-                repeats = 0;
-                if (!hud_even_sync(seq)) continue;
-            }
-        }
-        if (!phased) {
-            ready.slot = -1;
-            have_irq = 0;
-            last_push = 0;
-            if (!hud_due(period, last_start, sync_us)) continue;
-        } else if (ready.slot >= 0) {
-            /* Never submit stale telemetry after a stall. Wait time belongs to
-             * presentation pacing, not to the render/copy/submit measurements. */
-            if (sync_us - ready.render <= 5 * period) {
-                if (hud_push(&ready, period, &last_push)) {
-                    if (++push_errors >= 8) break;
-                } else push_errors = 0;
-            }
-            ready.slot = -1;
-        }
-        int slot = -1;
-        pthread_mutex_lock(&g_dir_mu);
-        for (int i = 0; i < DIRECT_BUFS; i++) if (!g_dir.busy[i]) { slot = i; break; }
-        pthread_mutex_unlock(&g_dir_mu);
-        if (slot < 0) {
-            __atomic_add_fetch(&g_dir.skipped, 1, __ATOMIC_RELAXED);
-            uint64_t now = now_us();
-            if (!busy_since) busy_since = now;
-            if (now - busy_since > STALE_US) break;
-            continue;
-        }
-        busy_since = 0;
-        uint64_t render_us = now_us();
-        float pitch, roll;
-        if (!att_at_shared(period, render_us, &pitch, &roll)) continue;
-        int shown = hud_render_current((uint32_t *)g_dir.stage, pitch, roll, period, render_us,
-                                       g_dir.stage_bits);
-        uint64_t drawn = now_us();
-        direct_copy_frame(slot);
-        uint64_t copied = now_us();
-        *(uint64_t *)((uint8_t *)g_dir.desc[slot] + DIRECT_FRM_PTS) = render_us;
-        if (g_dir.mem_sync)
-            g_dir.mem_sync(*(void **)((uint8_t *)g_dir.desc[slot] + DIRECT_FRM_MEM), 1);
-        ready = (hud_frame){ slot, shown, render_us, drawn, copied, now_us() };
-        if (phased) continue;  /* Single producer retains this free slot until the next even IRQ. */
-        int r = hud_push(&ready, period, NULL);
-        ready.slot = -1;  /* Never replay a 60 Hz buffer after a mode switch. */
-        if (r) {
-            if (++push_errors >= 8) break;
-            usleep((useconds_t)period);
-        } else {
-            push_errors = 0;
-            last_start = hud_divisor(period) == 2 ? sync_us : 0;
-        }
-    }
-    __atomic_store_n(&g_presented, 0, __ATOMIC_RELEASE);
-    if (irq_fd >= 0) close(irq_fd);
-    if (plane_on) direct_set_enabled(0);
-    if (!__atomic_load_n(&g_direct_stop, __ATOMIC_ACQUIRE))
-        __atomic_store_n(&g_output_failed, 1, __ATOMIC_RELEASE);
-    return NULL;
-}
-
-static int direct_start(void) {
-    if (direct_load() != 0) return -1;
-    if (arhome_take() != 0) {
-        TG_LOG(H, TG_WARN, "direct plane: dji_arhome is not available to release GFX1");
-        return -1;
-    }
-    void *dev = __atomic_load_n(&g_hal_display_dev, __ATOMIC_ACQUIRE);
-    if (!dev) {
-        TG_LOG(H, TG_WARN, "direct plane: /dev/dji_display handle was not captured");
-        arhome_give();
-        return -1;
-    }
-    if (!g_dir.disp) {
-        int r = g_dir.display_open(dev, &g_dir.disp, 0);
-        if (r || !g_dir.disp) {
-            TG_LOG(H, TG_WARN, "direct plane: display_open failed (%d)", r);
-            arhome_give();
-            return -1;
-        }
-    }
-    if (direct_alloc() != 0) { arhome_give(); return -1; }
-    if (direct_acquire() != 0) { arhome_give(); return -1; }
-    arhome_claim();
-    if (overlay_gate_begin() != 0) {
-        TG_LOG(H, TG_WARN, "direct plane: core.display overlay gate unavailable");
-        direct_release();
-        arhome_give();
-        return -1;
-    }
-    __atomic_store_n(&g_hud_visible, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_output_failed, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_vis_queued, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_direct_stop, 0, __ATOMIC_RELEASE);
-    if (pthread_create(&g_panel_thread, NULL, panel_thread, NULL) != 0) {
-        overlay_end();
-        direct_release();
-        arhome_give();
-        return -1;
-    }
-    __atomic_store_n(&g_direct_active, 1, __ATOMIC_RELEASE);
-    TG_LOG(H, TG_INFO, "output: direct GFX1 plane %d, %dx%d at %d,%d, vsync-paced", DIRECT_PLANE,
-           CARD_W, CARD_H, CARD_X, CARD_Y);
-    return 0;
-}
-
-static void direct_stop(void) {
-    __atomic_store_n(&g_feed_ok, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_hud_visible, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_direct_stop, 1, __ATOMIC_RELEASE);
-    wake_panel();
-    if (__atomic_exchange_n(&g_direct_active, 0, __ATOMIC_ACQ_REL))
-        pthread_join(g_panel_thread, NULL);
-    overlay_end();
-    direct_release();
-    /* Keep dji_arhome stopped while this dji_glasses process lives: restarting it reorders
-     * GFX0 under GFX1 (the service sets GFX0 order 1). The destructor restores it on exit;
-     * the marker also lets the next session restore it after a crash. */
+           "OTHER", target.sched_priority, target_nice);
 }
 
 /* ---- the worker: attitude source and renderer ------------------------------ */
 
-static void *worker(void *arg) {
-    (void)arg;
+/* Worker-local counters. Publication measures the shared file, not panel scanout. */
+typedef struct {
+    uint64_t start, cpu, draw, copy, area, age, oldest;
+    unsigned long ui, skipped, samples, rendered, published, idle, busy;
+} overlay_stats;
+
+static uint64_t worker_cpu_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts)) return 0;
+    return (uint64_t)ts.tv_sec * 1000000u + ts.tv_nsec / 1000u;
+}
+
+static void report_overlay(overlay_stats *s, uint64_t now) {
+    uint64_t elapsed = now - s->start;
+    if (elapsed < 1000000) return;
+    uint64_t cpu = worker_cpu_us();
+    double hz = 1000000.0 / elapsed;
+    unsigned long n = s->rendered ? s->rendered : 1;
+    TG_LOG(H, TG_DEBUG, "overlay Hz: samples %.1f UI %.1f render %.1f publish %.1f; UI skipped %lu idle %lu busy %lu",
+           s->samples * hz, s->ui * hz, s->rendered * hz, s->published * hz, s->skipped, s->idle, s->busy);
+    TG_LOG(H, TG_DEBUG, "overlay us: draw %.0f copy %.0f age avg/max %.0f/%llu; dirty %.1f%% worker CPU %.1f%%",
+           (double)s->draw / n, (double)s->copy / n, (double)s->age / n, (unsigned long long)s->oldest,
+           100.0 * s->area / ((double)n * CARD_W * CARD_H), cpu >= s->cpu ? 100.0 * (cpu - s->cpu) / elapsed : 0.0);
+    *s = (overlay_stats){ .start = now, .cpu = cpu };
+}
+
+/* Render the first fresh sample immediately, then follow UI submissions.
+ * Multiple submissions since the last observation require only one render. */
+static int overlay_due(int first, unsigned long delta, long long elapsed_ms) {
+    return first || delta || elapsed_ms >= STALL_MS;
+}
+
+static void run_session(int src) {
     int priority = hud_priority_mode();
-    hud_thread_priority("HUD worker/overlay", 0, priority);
+    hud_thread_priority("HUD worker/overlay", priority);
     int fd = -1, last_open = TG_HUB_OK, last_event = TG_HUB_OK, logged_overlay = 0;
-    long long next_try = 0, next_frame = 0;
+    long long next_try = 0;
     uint64_t last_sample = 0;
     tape_state_init();
     float raw_pitch = 0.f, raw_roll = 0.f;
     int raw_valid = 0, have = 0, seen_push = 0;
-    uint64_t last_debug = 0, lost_since = 0;
-    uint64_t last_report = 0;
-    unsigned long last_ui_frames = 0;
+    uint64_t last_debug = 0;
+    overlay_stats stats = { .start = now_us(), .cpu = worker_cpu_us() };
+    uint64_t counted_sample = 0;
+    unsigned long last_ui_frames = D->frames();
     long long last_due_ms = 0, last_detect_ms = 0, last_panel_ms = 0, last_vis_ms = 0;
     double panel_hz = 60.0, panel_logged = -1.0;
     uint64_t panel_us = 16667u;
-    int seen_sync = 0;
-    int direct_ok = 0, direct_tried = 0;
-    if (__atomic_load_n(&g_hal_display_dev, __ATOMIC_ACQUIRE)) {
-        direct_tried = 1;
-        direct_ok = direct_start() == 0;
-        if (!direct_ok) TG_LOG(H, TG_INFO, "output: direct GFX1 unavailable; using core.display overlay");
-    }
-
+    int first = 1;
     status_set(LADDER_WAITING);
     while (!__atomic_load_n(&g_stop, __ATOMIC_RELAXED)) {
         int mode = hud_priority_mode();
         if (mode != priority) {
-            hud_thread_priority("HUD worker/overlay", 0, mode);
+            hud_thread_priority("HUD worker/overlay", mode);
             priority = mode;
         }
-        int src = __atomic_load_n(&g_source, __ATOMIC_RELAXED);
         uint64_t now = now_us();
         telemetry sample = osd_snapshot();
 
@@ -3248,7 +2487,7 @@ static void *worker(void *arg) {
                 tg_hub_close(fd);
                 fd = -1;
                 have = 0;
-                att_reset_shared();
+                att_reset_worker();
                 next_try = 0;
                 last_open = TG_HUB_OK;
             }
@@ -3266,15 +2505,14 @@ static void *worker(void *arg) {
                     raw_pitch = p;
                     raw_roll = r;
                     raw_valid = 1;
-                    att_push_shared(p, r, t_sample);
+                    att_push_worker(p, r, t_sample);
                 }
                 last_sample = t_sample;
                 have = 1;
-                status_set(LADDER_ACTIVE_AIRCRAFT);
                 if (now - last_debug >= 1000000) {
                     last_debug = now;
                     float dp, dr, fp, fr;
-                    att_debug_shared(panel_us, t_sample, &fp, &fr, &dp, &dr);
+                    att_debug_worker(panel_us, t_sample, &fp, &fr, &dp, &dr);
                     char spd_txt[24] = "-", alt_txt[24] = "-", hdg_txt[24] = "-";
                     if (sample.fields & HUD_SPEED) {
                         int spd_unit = sample.speed_unit;
@@ -3291,20 +2529,16 @@ static void *worker(void *arg) {
                     }
                     if (sample.fields & HUD_HDG)
                         snprintf(hdg_txt, sizeof hdg_txt, "%03d", sample.hdg);
-                    TG_LOG(H, TG_DEBUG, "aircraft attitude: pitch %+.1f roll %+.1f (OSD %+.1f/%+.1f, rate %+.0f/%+.0f deg/s, %u messages, batt %d%% thr %d%%, %lu renders, %lu UI frames, direct %d/%d/%d, OSD spd %s alt %s hdg %s)",
+                    TG_LOG(H, TG_DEBUG, "aircraft attitude: pitch %+.1f roll %+.1f (OSD %+.1f/%+.1f, rate %+.0f/%+.0f deg/s, %u messages, batt %d%% thr %d%%, OSD spd %s alt %s hdg %s)",
                            (double)fp, (double)fr, (double)p, (double)r, (double)dp, (double)dr, osd_n,
                            (sample.fields & HUD_BATT) ? sample.batt : -1,
                            (sample.fields & HUD_THR) ? sample.thr : rc_throttle(),
-                           __atomic_load_n(&g_render_count, __ATOMIC_RELAXED), D ? D->frames() : 0ul,
-                           __atomic_load_n(&g_dir.pushed, __ATOMIC_RELAXED),
-                           __atomic_load_n(&g_dir.popped, __ATOMIC_RELAXED),
-                           __atomic_load_n(&g_dir.dropped, __ATOMIC_RELAXED),
                            spd_txt, alt_txt, hdg_txt);
                 }
             } else {
                 have = 0;
                 raw_valid = 0;
-                att_reset_shared();
+                att_reset_worker();
                 status_set(LADDER_WAITING);
             }
         } else {
@@ -3321,6 +2555,7 @@ static void *worker(void *arg) {
                         }
                         status_set(LADDER_NO_HUB);
                     } else {
+                        if (__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE)) break;
                         int r = tg_hub_subscribe(fd, TG_HUB_TOPIC_IMU);
                         if (r != TG_HUB_OK) {
                             TG_LOG(H, TG_WARN, "cannot subscribe to the head IMU: %s", tg_hub_strerror(r));
@@ -3350,7 +2585,7 @@ static void *worker(void *arg) {
                     fd = -1;
                     have = 0;
                     raw_valid = 0;
-                    att_reset_shared();
+                    att_reset_worker();
                     next_try = now_ms() + RETRY_MS;
                     status_set(LADDER_WAITING);
                 }
@@ -3359,13 +2594,18 @@ static void *worker(void *arg) {
             if (got > 0 && m.hdr.type == TG_HUB_SAMPLE && m.hdr.topic == TG_HUB_TOPIC_IMU) {
                 float yaw, p, r;
                 tg_hub_imu_ypr(&m.u.imu, &yaw, &p, &r);
-                if (!isfinite(p) || !isfinite(r)) continue;
+                if (!isfinite(p) || !isfinite(r)) {
+                    have = 0;
+                    att_reset_worker();
+                    overlay_end();
+                    status_set(LADDER_WAITING);
+                    continue;
+                }
                 if (__atomic_load_n(&g_flip_roll, __ATOMIC_RELAXED)) r = -r;
                 uint64_t t = now_us();
-                att_push_shared(p, r, t);
+                att_push_worker(p, r, t);
                 last_sample = t;
                 have = 1;
-                status_set(LADDER_ACTIVE_HEAD);
             } else if (got > 0 && m.hdr.type == TG_HUB_EVENT && m.hdr.topic == TG_HUB_TOPIC_IMU) {
                 if (m.hdr.status != last_event) {
                     TG_LOG(H, m.hdr.status == TG_HUB_E_UNAVAILABLE ? TG_INFO : TG_WARN, "head IMU: %s",
@@ -3376,26 +2616,25 @@ static void *worker(void *arg) {
                 else if (m.hdr.status == TG_HUB_E_FAILED) status_set(LADDER_WAITING);
                 have = 0;
                 raw_valid = 0;
-                att_reset_shared();
+                att_reset_worker();
             }
         }
 
+        if (__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE)) break;
         uint64_t feed_now = now_us();
         update_tapes(sample, feed_now);
         int fresh = have && feed_now >= last_sample && feed_now - last_sample <= STALE_US;
-        if (!fresh) __atomic_store_n(&g_presented, 0, __ATOMIC_RELEASE);
-        if (__atomic_exchange_n(&g_feed_ok, fresh, __ATOMIC_ACQ_REL) != fresh) wake_panel();
-
-        /* Render one overlay frame per new UI frame (D->frames() counts the GUI's pushed
-         * frames), so the card advances in step with the panel instead of beating against it
-         * with a free-running timer. If the UI goes completely idle (no frame for STALL_MS),
-         * write one card anyway so the next redraw picks it up; without core.display's
-         * frame counter, fall back to the free-running FRAME_MS timer. */
-        if (!direct_ok) {
-            uint64_t cu = now_us();
-            att_clock_shared(panel_us, cu);
-            tape_clock_shared(panel_us, cu);
+        if (fresh && last_sample != counted_sample) {
+            counted_sample = last_sample;
+            ++stats.samples;
         }
+        if (!fresh) {
+            if (g_ov.map) overlay_end();
+            if (have) status_set(LADDER_WAITING);
+        }
+        report_overlay(&stats, feed_now);
+        att_clock_worker(panel_us, feed_now);
+        tape_clock_worker(panel_us, feed_now);
 
         long long t = now_ms();
         if (t - last_panel_ms >= 2000) {
@@ -3406,9 +2645,8 @@ static void *worker(void *arg) {
                 panel_logged = hz;
                 panel_hz = hz;
                 panel_us = (uint64_t)(1000000.0 / panel_hz + 0.5);
-                __atomic_store_n(&g_panel_us, panel_us, __ATOMIC_RELAXED);
-                TG_LOG(H, TG_INFO, "panel clock: %.2f Hz, filter tick %llu us, GFX1 target %.2f Hz",
-                       panel_hz, (unsigned long long)panel_us, panel_hz / hud_divisor(panel_us));
+                TG_LOG(H, TG_INFO, "panel clock: %.2f Hz, filter tick %llu us",
+                       panel_hz, (unsigned long long)panel_us);
             }
         }
         if (D && t - last_detect_ms >= 500) {
@@ -3417,16 +2655,6 @@ static void *worker(void *arg) {
                 if (D->ui_post(ui_detect, NULL) < 0) __atomic_store_n(&g_det_queued, 0, __ATOMIC_RELEASE);
             }
         }
-        if (!direct_ok && !direct_tried && __atomic_load_n(&g_hal_display_dev, __ATOMIC_ACQUIRE)) {
-            direct_tried = 1;
-            direct_ok = direct_start() == 0;
-            if (!direct_ok) TG_LOG(H, TG_INFO, "output: direct GFX1 unavailable; using core.display overlay");
-        }
-        if (direct_ok && __atomic_load_n(&g_output_failed, __ATOMIC_ACQUIRE)) {
-            TG_LOG(H, TG_WARN, "GFX1 repeatedly failed, switching to core.display");
-            direct_stop();
-            direct_ok = 0;
-        }
         if (D && g_ov.map && t - last_vis_ms >= 50) {
             last_vis_ms = t;
             if (!__atomic_exchange_n(&g_vis_queued, 1, __ATOMIC_ACQ_REL)) {
@@ -3434,75 +2662,82 @@ static void *worker(void *arg) {
                     __atomic_store_n(&g_vis_queued, 0, __ATOMIC_RELEASE);
             }
         }
-        if (direct_ok) {
-            if (feed_now - last_report >= 1000000) {
-                report_times();
-                last_report = feed_now;
-            }
+        unsigned long ui = D->frames();
+        unsigned long delta = ui - last_ui_frames;
+        last_ui_frames = ui;
+        stats.ui += delta;
+        if (!fresh) {
+            first = 1;
             if (src != SRC_HEAD) wait_input(sample.count);
             continue;
         }
-        int due = 0, from_frame = 0;
-        if (D) {
-            unsigned long uf = D->frames();
-            if (uf != last_ui_frames) {
-                last_ui_frames = uf;
-                due = 1;
-                from_frame = 1;
-            } else if (t - last_due_ms >= STALL_MS) {
-                due = 1;
-            }
-        } else if (t >= next_frame) {
-            due = 1;
-        }
-        if (!due) {
-            if (!have && src != SRC_HEAD) wait_input(sample.count);
-            else sleep_ms(1);
+        if (!overlay_due(first, delta, t - last_due_ms)) {
+            if (src != SRC_HEAD) sleep_ms(1);
             continue;
         }
+        if (delta > 1) stats.skipped += delta - 1;
+        if (!first && !delta) ++stats.idle;
+        first = 0;
         last_due_ms = t;
-        next_frame = t + FRAME_MS;
-        if (from_frame && !seen_sync && g_ov.map) {
-            seen_sync = 1;
-            TG_LOG(H, TG_INFO, "frame sync: following the UI's frames");
-        }
-
         uint64_t render_us = now_us();
-        if (have && render_us - last_sample <= STALE_US) {
-            lost_since = 0;
+        if (render_us - last_sample <= STALE_US) {
             float pitch, roll;
-            if (!att_at_shared(panel_us, render_us, &pitch, &roll)) continue;
+            if (!att_at_worker(panel_us, render_us, &pitch, &roll)) continue;
             if (!g_ov.map) {
                 if (overlay_begin() == 0) {
+                    status_set(src == SRC_HEAD ? LADDER_ACTIVE_HEAD : LADDER_ACTIVE_AIRCRAFT);
                     logged_overlay = 0;
                     TG_LOG(H, TG_INFO, "overlay card %dx%d at %d,%d", CARD_W, CARD_H, CARD_X, CARD_Y);
-                } else if (!logged_overlay++) {
-                    TG_LOG(H, TG_WARN, "overlay is busy or unavailable; retrying");
+                } else {
+                    status_set(LADDER_NO_CARD);
+                    ++stats.busy;
+                    if (!logged_overlay) TG_LOG(H, TG_WARN, "overlay is busy or unavailable; retrying");
+                    logged_overlay = 1;
                 }
             }
             if (g_ov.map) {
+                uint64_t begin = now_us();
                 int shown = hud_render_current(g_frame, pitch, roll, panel_us, render_us,
                                                g_frame_prev_bits);
-                overlay_write(g_frame);
-                __atomic_store_n(&g_last_present_us, render_us, __ATOMIC_RELEASE);
-                if (__atomic_load_n(&g_hud_visible, __ATOMIC_RELAXED))
-                    __atomic_store_n(&g_presented, shown, __ATOMIC_RELEASE);
-                __atomic_add_fetch(&g_render_count, 1, __ATOMIC_RELAXED);
+                uint64_t drawn = now_us();
+                unsigned area = overlay_write(g_frame);
+                uint64_t end = now_us();
+                ++stats.rendered;
+                stats.published += area != 0;
+                stats.area += area;
+                stats.draw += drawn - begin;
+                stats.copy += end - drawn;
+                uint64_t age = end - last_sample;
+                stats.age += age;
+                if (age > stats.oldest) stats.oldest = age;
+                __atomic_store_n(&g_last_present_us, end, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_presented, age <= STALE_US ? shown : 0, __ATOMIC_RELEASE);
             }
-        } else if (g_ov.map) {
-            /* no attitude for a moment (e.g. an OSD repaint): keep the last frame, hide only
-             * when it is really gone, so a brief gap does not blink the ladder */
-            uint64_t tnow = now_us();
-            if (!lost_since) lost_since = tnow;
-            if (tnow - lost_since > 300000u) overlay_end();
         }
     }
 
-    if (direct_ok) direct_stop();
-    else overlay_end();
-    __atomic_store_n(&g_presented, 0, __ATOMIC_RELEASE);
+    overlay_end();
+    uint64_t stopped = __atomic_load_n(&g_stop_us, __ATOMIC_ACQUIRE);
+    if (stopped) TG_LOG(H, TG_DEBUG, "overlay release after stop request: %llu us",
+                        (unsigned long long)(now_us() - stopped));
     if (fd >= 0) tg_hub_close(fd);
     status_set(LADDER_OFF);
+}
+
+/* Never join a worker in the config callback. Hub handshakes can take seconds.
+ * Only this thread can release the card or begin the next session. */
+static void *worker(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&g_mu);
+    while (__atomic_load_n(&g_enabled, __ATOMIC_ACQUIRE)) {
+        g_worker_source = __atomic_load_n(&g_source, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_stop, 0, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&g_mu);
+        run_session(g_worker_source);
+        pthread_mutex_lock(&g_mu);
+    }
+    g_running = 0;
+    pthread_mutex_unlock(&g_mu);
     return NULL;
 }
 
@@ -3901,8 +3136,7 @@ static void read_config(void) {
     __atomic_store_n(&g_flip_roll, flip_roll, __ATOMIC_RELAXED);
     __atomic_store_n(&g_hide_sources, hide_sources, __ATOMIC_RELAXED);
     int hud = H->cfg_get(NULL, "priority", v, sizeof v) <= 0 || hud_priority_value(v);
-    if (__atomic_exchange_n(&g_priority_hud, hud, __ATOMIC_ACQ_REL) != hud)
-        wake_panel();  /* Also apply changes while a menu hides the plane. */
+    __atomic_store_n(&g_priority_hud, hud, __ATOMIC_RELEASE);
 }
 
 static const char *source_name(int source) {
@@ -3920,13 +3154,12 @@ static int start_worker(void) {
             return -1;
         }
     }
-    __atomic_store_n(&g_stop, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_det_queued, 0, __ATOMIC_RELEASE);
-    g_worker_source = __atomic_load_n(&g_source, __ATOMIC_RELAXED);
-    if (pthread_create(&g_thread, NULL, worker, NULL) != 0) {
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, worker, NULL) != 0) {
         TG_LOG(H, TG_ERROR, "cannot start the attitude thread");
         return -1;
     }
+    pthread_detach(thread);
     g_running = 1;
     return 0;
 }
@@ -3934,12 +3167,12 @@ static int start_worker(void) {
 /* g_mu held */
 static void stop_worker(void) {
     if (!g_running) return;
+    __atomic_store_n(&g_stop_us, now_us(), __ATOMIC_RELEASE);
     __atomic_store_n(&g_stop, 1, __ATOMIC_RELEASE);
     pthread_mutex_lock(&g_osd_mu);
     pthread_cond_signal(&g_input_cv);
     pthread_mutex_unlock(&g_osd_mu);
-    pthread_join(g_thread, NULL);
-    g_running = 0;
+    __atomic_store_n(&g_presented, 0, __ATOMIC_RELEASE);
 }
 
 __attribute__((visibility("default"))) void tg_mod_changed(int what) {
@@ -3950,8 +3183,8 @@ __attribute__((visibility("default"))) void tg_mod_changed(int what) {
     int source = __atomic_load_n(&g_source, __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_mu);
     if (__atomic_load_n(&g_enabled, __ATOMIC_RELAXED)) {
-        if (g_running && source != g_worker_source) stop_worker();   /* the hub is only for head mode */
-        if (!g_running) start_worker();
+        if (g_running && source != g_worker_source) stop_worker();
+        if (!g_running && D) start_worker();
     } else {
         stop_worker();
         pthread_mutex_lock(&g_osd_mu);
@@ -3968,6 +3201,7 @@ __attribute__((visibility("default"))) void tg_mod_changed(int what) {
 }
 
 __attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {
+    uint64_t init_us = now_us();
     H = host;
     __atomic_store_n(&g_mod_ready, 1, __ATOMIC_RELEASE);
     char run[400];
@@ -3978,15 +3212,10 @@ __attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {
     int tint = __atomic_load_n(&g_tint, __ATOMIC_RELAXED);
     TG_LOG(H, TG_INFO, "OSD colour: %s", TINTS[tint].name);
     D = H->service_get(TG_SERVICE_DISPLAY, TG_DISPLAY_VERSION);
-    arhome_recover(D && __atomic_load_n(&g_enabled, __ATOMIC_RELAXED));
     if (D) D->ui_post(font_load, NULL);
     if (!D) {
         TG_LOG(H, TG_WARN, "no display service version %d (core.display 1.1.0); nothing can be drawn", TG_DISPLAY_VERSION);
         status_set(LADDER_NO_DISPLAY);
-        return 0;
-    }
-    if (!__atomic_load_n(&g_enabled, __ATOMIC_RELAXED)) {
-        status_set(LADDER_OFF);
         return 0;
     }
     /* the sticks, as DJI's own OSD stick gauge reads them */
@@ -3998,15 +3227,20 @@ __attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {
         if (ga && obj && vmt) g_rc = ga(obj, vmt);
         if (!g_rc) TG_LOG(H, TG_WARN, "no RC channel object; the throttle gauge stays empty");
     }
+    if (!__atomic_load_n(&g_enabled, __ATOMIC_RELAXED)) {
+        status_set(LADDER_OFF);
+        return 0;
+    }
     /* g_real_dp is resolved lazily, on the first display-port message: by then every preloaded mod
      * is in place, so the chain reaches the next interposer (the flight-path vector, if loaded
      * after this one) and only then DJI's handler. Resolving here, in tg_mod_init, would cache
      * DJI's function before a later mod is loaded and bypass its hook. */
     int source = __atomic_load_n(&g_source, __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_mu);
-    int rc = start_worker();
+    int rc = g_running ? 0 : start_worker();
     pthread_mutex_unlock(&g_mu);
     if (rc < 0) return -1;
+    TG_LOG(H, TG_DEBUG, "HUD initialization: %llu us", (unsigned long long)(now_us() - init_us));
     TG_LOG(H, TG_INFO, "ready: %s-referenced HUD, %dx%d card at %d,%d", source_name(source),
            CARD_W, CARD_H, CARD_X, CARD_Y);
     return 0;
