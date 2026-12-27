@@ -11,3 +11,7 @@
 
 - Start with offline analysis. Never run raw ION cache synchronization probes on the goggles. Earlier probes caused kernel panics. Keep unverified C2D and DMA calls out of the live DJI process.
 - Confirm the aircraft is grounded and motors are off before any experiment that may interrupt FPV. Do not commit proprietary firmware, dumps, logs or device identifiers.
+
+## Outstanding work
+
+- Keep TODO.md in English. Update it in the same change as the work it tracks. Remove completed items and empty sections. For partially completed items, retain only the remaining work, including pending verification. Record completed work and test results in Git, outside TODO.md.
