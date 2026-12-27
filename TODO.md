@@ -2,11 +2,9 @@
 
 See [review of v1.16.9](https://github.com/tinkerglass-org/tinkerglass-mods/issues/13#issuecomment-8121915823) and [maintainer feedback](https://github.com/tinkerglass-org/tinkerglass-mods/issues/13#issuecomment-8122216841). Version numbers below are proposed milestones. Keep experimental builds local.
 
-## 1.16.10 — Fix memory corruption (P0)
+## Font resource validation
 
-- [ ] Remove the oversized copy back into the caller's device table when HAL initialization fails. Leave the caller's table intact and preserve the original error.
-- [ ] Test empty, minimal, full and already populated ION tables with a mock HAL. Check bounds and guard bytes on success and failure.
-- [ ] Audit buffer sizes, array indexing, memcpy and memmove in the OSD parser, renderer and font codec. Run host tests under AddressSanitizer and UndefinedBehaviorSanitizer.
+- [ ] Verify the compressed byte length of each DJI font atlas before decoding. The current descriptor supplies pixel dimensions, and the decoded size alone cannot establish the readable source extent.
 
 ## 1.16.11 — Use core.display exclusively (P0–P1)
 

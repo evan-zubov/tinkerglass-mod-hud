@@ -2285,30 +2285,28 @@ int duss_hal_initialize(hud_hal_dev_t *devs) {
     static int (*real)(hud_hal_dev_t *);
     if (!real) real = (int (*)(hud_hal_dev_t *))dlsym(RTLD_NEXT, "duss_hal_initialize");
     if (!real) return -1;
+    __atomic_store_n(&g_hal_init_augmented, 0, __ATOMIC_RELAXED);
     if (!devs) return real(devs);
+
+    /* Reserve both the ION slot and a terminator. Forward larger tables in
+     * full. The caller only owns its original slots, even on HAL failure. */
     hud_hal_dev_t copy[32];
-    int n = 0, has_ion = 0;
-    for (; n < 31 && devs[n].name; n++) {
-        copy[n] = devs[n];
-        if (strstr(devs[n].name, "ion")) has_ion = 1;
+    size_t n = 0;
+    for (; devs[n].name; ++n) {
+        if (n == sizeof copy / sizeof copy[0] - 2 || strstr(devs[n].name, "ion"))
+            return real(devs);
     }
-    if (!has_ion && n < 31) {
-        void *ai = dlsym(RTLD_NEXT, "duss_hal_attach_ion_mem");
-        void *di = dlsym(RTLD_NEXT, "duss_hal_detach_ion_mem");
-        if (!ai) ai = dlsym(RTLD_DEFAULT, "duss_hal_attach_ion_mem");
-        if (!di) di = dlsym(RTLD_DEFAULT, "duss_hal_detach_ion_mem");
-        if (ai && di) {
-            copy[n].name = "/dev/ion0";
-            copy[n].attach = ai;
-            copy[n].detach = di;
-            copy[n].rsv = NULL;
-            n++;
-            __atomic_store_n(&g_hal_init_augmented, 1, __ATOMIC_RELAXED);
-        }
-    }
-    copy[n] = (hud_hal_dev_t){ NULL, NULL, NULL, NULL };
+    void *ai = dlsym(RTLD_NEXT, "duss_hal_attach_ion_mem");
+    void *di = dlsym(RTLD_NEXT, "duss_hal_detach_ion_mem");
+    if (!ai) ai = dlsym(RTLD_DEFAULT, "duss_hal_attach_ion_mem");
+    if (!di) di = dlsym(RTLD_DEFAULT, "duss_hal_detach_ion_mem");
+    if (!ai || !di) return real(devs);
+
+    memcpy(copy, devs, n * sizeof copy[0]);
+    copy[n] = (hud_hal_dev_t){ "/dev/ion0", ai, di, NULL };
+    copy[n + 1] = (hud_hal_dev_t){0};
     int r = real(copy);
-    if (r != 0) memcpy(devs, copy, (size_t)(n + 1) * sizeof copy[0]);
+    if (r == 0) __atomic_store_n(&g_hal_init_augmented, 1, __ATOMIC_RELAXED);
     return r;
 }
 
@@ -3592,6 +3590,7 @@ static int tint_build_atlas(int i, int color) {
     const tint_bmp *b = e ? e->block : NULL;
     if (!b || !b->pixel1 || b->frames < 1 || !b->frame_res || b->frame_w <= 0 || b->frame_h <= 0) return 0;
     const int fw = b->frame_w, fh = b->frame_h;
+    if ((size_t)fw > SIZE_MAX / 4u / (size_t)fh) return 0;
     const size_t bytes = (size_t)fw * (size_t)fh * 4u;
     unsigned char *px = malloc(bytes);
     if (!px) return 0;

@@ -12,8 +12,8 @@
 #define TG_LOG(...) ((void)0)
 static uint64_t tick = 1000000;
 static uint64_t now_us(void) { return tick; }
-static int ion, g_hal_init_augmented;
-static void *g_hal_ion_dev = &ion;
+static int ion, g_enabled = 1, g_hide_sources = 1;
+#include "memory.h"
 static struct { tg_popup_hdr *map; } g_ov;
 static uint64_t g_frame_prev_bits[TG_PITCH_LADDER_OVERLAY_H];
 #include "hud.inc"
@@ -85,6 +85,35 @@ static void test_osd(void) {
     assert(osd_snapshot().fields == HUD_THR);
 }
 
+static void test_osd_bounds(void) {
+    send_row(OSD_ROWS - 1, OSD_COLS - 1, "1234");
+    assert(g_osd[OSD_ROWS - 1][OSD_COLS - 1] == '1');
+    uint64_t count = g_latest.count;
+    send_row(OSD_ROWS, 0, "x");
+    send_row(0, OSD_COLS, "x");
+    assert(g_latest.count == count);
+
+    const size_t size = sizeof(duss_ev) + OSD_FWD_MAX;
+    duss_ev *e = calloc(1, size);
+    uint8_t storage[sizeof(duss_ev) + OSD_FWD_MAX + 1];
+    memset(storage, 0xa5, sizeof storage);
+    g_presented = HUD_SPEED;
+    g_last_present_us = tick;
+    e->data[0] = OSD_CMD_WRITE;
+    e->len = OSD_FWD_MAX;
+    e->data[e->len - 2] = OSD_SPEED_LABEL;
+    e->data[e->len - 1] = '7';
+    assert(!osd_filter_event(e, storage, size - 1));
+    assert(storage[0] == 0xa5);
+    duss_ev *filtered = osd_filter_event(e, storage, size);
+    assert(filtered && filtered->data[e->len - 1] == ' ');
+    assert(e->data[e->len - 1] == '7' && storage[size] == 0xa5);
+    e->len++;
+    assert(!osd_filter_event(e, storage, sizeof storage));
+    free(e);
+    g_presented = 0;
+}
+
 static void test_overlay(void) {
     size_t bytes = sizeof(tg_popup_hdr) + CARD_W * CARD_H * 4;
     tg_popup_hdr *sdk = calloc(1, bytes), *h = g_ov.map = calloc(1, bytes);
@@ -111,6 +140,8 @@ static void test_overlay(void) {
 
 int main(int argc, char **argv) {
     fail = atoi(argv[1]);
+    g_hal_ion_dev = &ion;
+    if (!fail) { test_hal(); test_codec(); }
     g_dir.mem_alloc = allocate;
     g_dir.mem_map = map;
     assert(direct_alloc() == (fail ? -1 : 0));
@@ -134,6 +165,7 @@ int main(int argc, char **argv) {
     assert(hud_due(16683, 1000000, 1010000));
     assert(hud_due(9967, 0, 1000));
     test_osd();
+    test_osd_bounds();
     test_overlay();
     for (int sign = -1; sign <= 1; sign += 2) {
         alt_track a = {0};

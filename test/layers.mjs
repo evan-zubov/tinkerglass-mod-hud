@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+const sanitize = process.env.HUD_SANITIZE === "1"
+    ? ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"] : [];
 const root = fileURLToPath(new URL("..", import.meta.url));
 const src = readFileSync(join(root, "pitch_ladder.c"), "utf8").replaceAll("\r\n", "\n");
 function section(begin, end) {
@@ -72,7 +74,7 @@ const dir=mkdtempSync(join(tmpdir(),"hud-layers-"));
 try {
     const file=join(dir,"layers.c"), exe=join(dir,"layers.exe");
     writeFileSync(file,code);
-    execFileSync(process.env.CC || "gcc",["-O2","-std=gnu11","-I",join(root,"gen"),file,"-lm","-o",exe],{stdio:"inherit"});
+    execFileSync(process.env.CC || "gcc",[...sanitize, "-O2","-std=gnu11","-I",join(root,"gen"),file,"-lm","-o",exe],{stdio:"inherit"});
     execFileSync(exe,[],{stdio:"inherit"});
 } finally {
     rmSync(dir,{recursive:true,force:true});

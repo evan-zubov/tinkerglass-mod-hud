@@ -45,7 +45,7 @@ static int tint_ew_unpack(const unsigned char *src, size_t len, unsigned char *d
         if (c > free_code || (c == free_code && prev < 0)) return -1;
         int kwk = c == free_code;                   /* the KwKwK case: string(prev) + its first */
         int from = kwk ? prev : c;
-        if (out + g_dict[from].len + (size_t)kwk > want) return -1;
+        if (g_dict[from].len + (size_t)kwk > want - out) return -1;
         int n = dict_write(dst + out, from);
         if (kwk) {
             dst[out + n] = g_dict[prev].first;

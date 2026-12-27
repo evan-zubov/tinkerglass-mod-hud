@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+const sanitize = process.env.HUD_SANITIZE === "1"
+    ? ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"] : [];
 const root = fileURLToPath(new URL("..", import.meta.url));
 const src = readFileSync(join(root, "pitch_ladder.c"), "utf8").replaceAll("\r\n", "\n");
 function section(begin, end) {
@@ -18,7 +20,7 @@ const code = [
     section("#define STALE_US", "#define RETRY_MS"),
     section("enum { SPEED_UNIT_KMH", "/* Smoothed tape"),
     section("/* The message as dji_glasses", "/* Wake on new samples"),
-    section("#define OSD_FWD_MAX", "/* Prepare the event"),
+    section("#define OSD_FWD_MAX", "/* Exported, and named after DJI"),
     section("#define ALT_VEL_TAU_S", "/* ---- direct GFX1"),
     section("typedef struct __attribute__((packed)) {\n    uint8_t enable", "static pthread_mutex_t g_dir_mu"),
     section("static int hud_priority_value(", "static int hud_priority_mode("),
@@ -28,6 +30,7 @@ const code = [
 ].join("\n");
 const dir = mkdtempSync(join(tmpdir(), "tg-hud-"));
 try {
+    writeFileSync(join(dir, "hal.inc"), section("typedef struct { const char *name; void *attach", '__attribute__((visibility("default")))\nint duss_hal_device_open'));
     writeFileSync(join(dir, "hud.inc"), code);
     writeFileSync(join(dir, "panel.inc"), [
         section("static pthread_mutex_t g_dir_mu", "static pthread_t g_panel_thread"),
@@ -35,11 +38,11 @@ try {
         section("static int hud_irq_read(", "static int direct_start(void) {")
     ].join("\n"));
     const exe = join(dir, "test.exe");
-    execFileSync(process.env.CC || "gcc", ["-O2", "-std=gnu11", "-pthread", "-I", dir,
+    execFileSync(process.env.CC || "gcc", [...sanitize, "-O2", "-std=gnu11", "-pthread", "-I", dir,
         "-I", join(root, "gen"), "-I", resolve(process.argv[2] || "../tinkerglass", "device/sdk"),
         join(root, "test", "hud.c"), "-lm", "-o", exe], { stdio: "inherit" });
     for (let i = 0; i <= 6; ++i) execFileSync(exe, [String(i)], { stdio: "inherit" });
-    console.log("PASS: even VSync, panel transitions, HUD cadence, telemetry, source masking, altitude, overlay parity and GFX1 allocation/map failures");
+    console.log("PASS: HAL table guards, LZW, OSD bounds, even VSync, panel transitions, HUD cadence, telemetry, source masking, altitude, overlay parity and GFX1 allocation/map failures");
 } finally {
     rmSync(dir, { recursive: true, force: true });
 }
