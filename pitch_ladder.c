@@ -3598,6 +3598,8 @@ static int tint_build_atlas(int i, int color) {
     /* The descriptor gives pixel dimensions only. Verify the readable compressed extent from
      * the ELF symbol behind pixel1 before the decoder reads the stream. */
     const size_t comp_len = tint_elf_addr_size(b->pixel1);
+    if (!comp_len && H)
+        TG_LOG(H, TG_WARN, "%s: compressed atlas extent unavailable; atlas stays untinted", TINT_ATLAS_NAMES[i]);
     if (tint_ew_unpack_at(b->pixel1, comp_len, b->frame_res[0].pixel1, px, bytes) != 0) {
         free(px);
         return 0;

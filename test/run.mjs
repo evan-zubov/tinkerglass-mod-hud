@@ -45,7 +45,12 @@ try {
         "-I", join(root, "gen"), "-I", resolve(process.argv[2] || "../tinkerglass", "device/sdk"),
         join(root, "test", "hud.c"), "-lm", "-o", exe], { stdio: "inherit" });
     for (let i = 0; i <= 6; ++i) execFileSync(exe, [String(i)], { stdio: "inherit" });
-    console.log("PASS: HAL table guards, LZW, font atlas extents, OSD bounds, even VSync, panel transitions, HUD cadence, telemetry, source masking, altitude, overlay parity and GFX1 allocation/map failures");
+    const elfExe = join(dir, "tint_elf_test.exe");
+    execFileSync(process.env.CC || "gcc", [...sanitize, "-O2", "-std=gnu11",
+        "-I", join(root, "test", "elf_stub"), "-I", root,
+        join(root, "test", "tint_elf_test.c"), "-o", elfExe], { stdio: "inherit" });
+    execFileSync(elfExe, [], { stdio: "inherit" });
+    console.log("PASS: HAL table guards, LZW, font atlas extents, ELF symbol bounds, OSD bounds, even VSync, panel transitions, HUD cadence, telemetry, source masking, altitude, overlay parity and GFX1 allocation/map failures");
 } finally {
     rmSync(dir, { recursive: true, force: true });
 }
