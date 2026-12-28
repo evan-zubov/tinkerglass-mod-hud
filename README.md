@@ -47,7 +47,7 @@ mods avoids colliding with the built-in `pitch_ladder` mod).
   stay claimed while the HUD runs. The original throttle stays visible with the gauges
   disabled. In Head mode the original aircraft pitch and roll remain available.
 - With **Animation** on (default), the selected tapes are hidden while the connected aircraft is
-  disarmed. Half a second after DJI's OSD status reports arming, the selected tapes enter
+  disarmed. One second after DJI's OSD status reports arming, the selected tapes enter
   together over half a second: speed from the left screen edge, heading from the top, and
   altitude from the right, while their opacity fades from 0 to the selected **Opacity**.
   Disarming plays the same half-second motion in reverse: the tapes slide back out to those
@@ -246,7 +246,7 @@ The current adapter assumes a single producer and tightly packed straight-alpha 
 | `opacity` | int | `100` | Opacity in % (`10…100`). |
 | `gauges` | bool | `true` | Battery and throttle bars. |
 | `labels` | bool | `true` | Degree labels on rungs. |
-| `animation` | bool | `true` | Hide the selected tapes while disarmed; slide and fade them in half a second after arming and out on disarm. |
+| `animation` | bool | `true` | Hide the selected tapes while disarmed; slide and fade them in one second after arming and out on disarm. |
 | `speed_tape` | bool | `true` | Show the airspeed tape; when on with Hide OSD Sources, always mask the FC speed element. |
 | `altitude_tape` | bool | `true` | Show the altitude tape; when on with Hide OSD Sources, always mask the FC altitude element. |
 | `heading_tape` | bool | `true` | Show the heading tape; when on with Hide OSD Sources, always mask the FC heading and compass-bar elements. |

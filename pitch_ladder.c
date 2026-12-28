@@ -92,13 +92,13 @@ typedef struct {
 } telemetry;
 
 /* ---- Tape animation -------------------------------------------------------- */
-/* With Animation on, the tapes are hidden while the aircraft is known disarmed. Half a second
+/* With Animation on, the tapes are hidden while the aircraft is known disarmed. One second
  * after arming is observed they slide in together from their screen edges (speed from the
  * left, heading from the top, altitude from the right) while fading from 0 to the HUD's
  * selected opacity. Disarming plays the same motion in reverse: they slide back out to the
  * edges and fade to 0 over half a second. Unknown arm state keeps them visible rather than
  * losing the readouts. */
-#define TAPE_ANIM_DELAY_US 500000u
+#define TAPE_ANIM_DELAY_US 1000000u
 #define TAPE_ANIM_SLIDE_US 500000u
 #define TAPE_SLIDE_X 280.f
 #define TAPE_SLIDE_Y 240.f

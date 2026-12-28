@@ -162,19 +162,19 @@ static void test_tape_animation(void) {
     assert(!a.hidden && a.fade == 1.f && a.speed_dx == 0.f && a.alt_dx == 0.f && a.hdg_dy == 0.f);
     a = tape_anim_for(1, 0, armed, 0.f, armed + 2000000u);
     assert(a.hidden && a.fade == 0.f);
-    /* Arming: hidden for the 0.5 s delay, then slide and fade in over 0.5 s. */
-    a = tape_anim_for(1, 1, armed, 0.f, armed + 499999u);
+    /* Arming: hidden for the 1 s delay, then slide and fade in over 0.5 s. */
+    a = tape_anim_for(1, 1, armed, 0.f, armed + 999999u);
     assert(a.hidden && a.fade == 0.f);
-    a = tape_anim_for(1, 1, armed, 0.f, armed + 500000u);
+    a = tape_anim_for(1, 1, armed, 0.f, armed + 1000000u);
     assert(a.hidden && a.fade == 0.f);
-    a = tape_anim_for(1, 1, armed, 0.f, armed + 500000u + 250000u);
+    a = tape_anim_for(1, 1, armed, 0.f, armed + 1000000u + 250000u);
     assert(!a.hidden && fabsf(a.fade - 0.5f) < 1e-6f);
     assert(fabsf(a.speed_dx + 140.f) < 1e-4f && fabsf(a.alt_dx - 140.f) < 1e-4f &&
            fabsf(a.hdg_dy + 120.f) < 1e-4f);
-    tape_anim early = tape_anim_for(1, 1, armed, 0.f, armed + 500000u + 125000u);
+    tape_anim early = tape_anim_for(1, 1, armed, 0.f, armed + 1000000u + 125000u);
     assert(!early.hidden && early.fade > 0.f && early.fade < a.fade);
     assert(early.speed_dx < a.speed_dx && early.alt_dx > a.alt_dx && early.hdg_dy < a.hdg_dy);
-    a = tape_anim_for(1, 1, armed, 0.f, armed + 1000000u);
+    a = tape_anim_for(1, 1, armed, 0.f, armed + 1500000u);
     assert(!a.hidden && a.fade == 1.f && a.speed_dx == 0.f && a.alt_dx == 0.f && a.hdg_dy == 0.f);
     a = tape_anim_for(1, 1, armed, 0.f, armed + 2000000u);
     assert(!a.hidden && a.fade == 1.f && a.speed_dx == 0.f && a.alt_dx == 0.f && a.hdg_dy == 0.f);
