@@ -107,9 +107,15 @@ The panel clock drives the filters. Display and recording cadence depend on DJI'
 **Direct** is experimental and may be less stable. A display failure can leave both
 eyepieces black. With the aircraft grounded and motors off, select **Rendering → Direct**,
 enable **HUD** and **Accept instability risk (HAL edit, dji_arhome stop)**, select
-**Apply changes** and reboot. The acknowledgement
-is saved. Without it, Direct stays inactive. To revert, select **Platform**, apply and
-reboot. Verify both displays and menus before flying.
+**Apply changes** and reboot. A confirmed Direct selection survives restarts.
+Saving Direct without acknowledgement restores Platform. Saving Platform clears the
+acknowledgement, so selecting Direct again requires a fresh confirmation. For CLI or
+web clients, save both Direct and its acknowledgement together.
+
+The mod sees saved settings after Back or Apply. It cannot see intermediate choices
+on an unsaved page. The settings watcher can take about half a second to react.
+Reopen the page to refresh the displayed values. Verify both displays and menus
+before flying.
 
 Direct uses a separate rendering thread. It targets every second hardware VSync at
 100 Hz and each VSync at 60 Hz. If the interrupt counter is unavailable it uses elapsed
@@ -156,6 +162,11 @@ frames requires instrumentation in TinkerGlass.
   DuDisplayPortView_onConfigChanged and DuDisplayPortView__Done. It does not interpose
   libc functions, so the build keeps FORTIFY enabled.
 - Head mode subscribes to the IMU through core.hub. Aircraft mode uses the FC OSD.
+
+The SDK has no config setter. To reset an inconsistent rendering selection, the mod
+locks the platform config directory using its existing .lock convention, rechecks its
+own file and atomically replaces it without the two rendering keys. Their manifest
+defaults then apply. Other settings are copied unchanged.
 
 ### What Direct changes
 
@@ -204,7 +215,7 @@ The current adapter assumes a single producer and tightly packed straight-alpha 
 |---|---|---|---|
 | `enabled` | bool | `true` | Show the HUD. |
 | `rendering` | enum | `Platform` | Platform or Direct. Apply and reboot. |
-| `direct_risk` | bool | `false` | Saved acknowledgement shown when Direct is selected. |
+| `direct_risk` | bool | `false` | Required for Direct. Cleared on saving Platform. |
 | `priority` | enum | `HUD` | CPU Priority. Use `HUD` for nice 0 or `DVR` for nice +2 on the HUD worker and Direct renderer. |
 | `hide_sources` | bool | `true` | Hide the FC's own pitch, roll, throttle, heading, altitude and speed OSD elements so only the HUD shows them; battery voltage stays visible. |
 | `color` | enum | `white` | Flight-OSD and HUD tint: `green` (`#38FF7A`), `orange` (`#FF9A28`), `white`. |
@@ -257,6 +268,7 @@ contract.json                         # mod-specific constants
 gen/tg_evan_zubov_hud_contract.h      # generated from contract.json
 pitch_ladder.c                        # preload library source
 hud_surface.h                         # private surface API
+render_config.h                       # rendering selection and acknowledgement
 gfx1_surface.h                        # local Goggles 3 provider
 tint_ew.h                             # self-contained EW LZW stream codec for OSD tinting
 tint_elf.h                            # loaded-ELF symbol byte length for font atlas streams

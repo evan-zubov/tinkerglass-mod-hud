@@ -193,10 +193,6 @@ int main(int argc, char **argv) {
     assert(direct_alloc() == (fail ? -1 : 0));
     assert(step == (fail ? fail : 6));
     if (fail) return 0;
-    assert(!choose_direct(1, NULL, NULL) && !choose_direct(1, "Platform", "1"));
-    assert(!choose_direct(1, "Direct", "0") && !choose_direct(1, "Direct", "true"));
-    assert(!choose_direct(1, "direct", "1") && choose_direct(1, "Direct", "1"));
-    assert(!choose_direct(0, "Direct", "1"));
     hud_fini();
     assert(!restore_calls);
     g_arhome_owned = g_arhome_stopped_by_us = 1;

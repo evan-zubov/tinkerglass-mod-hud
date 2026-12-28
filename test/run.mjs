@@ -56,7 +56,7 @@ try {
         section("static void *worker(", "/* ---- OSD colour:")
     ].join("\n"));
     writeFileSync(join(dir, "surface.inc"), [
-        section("static int g_direct_requested;", '#include "gfx1_surface.h"'),
+        section("static int g_direct_requested;", '#include "render_config.h"'),
         section("typedef struct { const char *name; void *attach", '__attribute__((visibility("default")))\nint duss_hal_device_open', provider),
         section("typedef struct __attribute__((packed))", "static volatile int g_arhome_owned", provider),
         section("static int arhome_request_restore(", "static void arhome_give(", provider),
@@ -69,6 +69,11 @@ try {
         section("static unsigned hud_divisor(", "/* Only this binding"),
         section("typedef struct {\n    const hud_surface_api *display;", "/* ---- the worker: attitude")
     ].join("\n"));
+    const configExe = join(dir, "render_config.exe");
+    execFileSync(process.env.CC || "gcc", [...sanitize, "-O2", "-std=gnu11", "-I", root,
+        join(root, "test", "render_config.c"), "-o", configExe], { stdio: "inherit" });
+    execFileSync(configExe, [], { cwd: dir, stdio: "inherit" });
+    console.log("PASS: saved rendering, confirmation reset, stale repair and config preservation");
     const surfaceExe = join(dir, "surface.exe");
     execFileSync(process.env.CC || "gcc", [...sanitize, "-O2", "-std=gnu11", "-pthread", "-I", dir,
         "-I", root, join(root, "test", "surface.c"), "-o", surfaceExe], { stdio: "inherit" });

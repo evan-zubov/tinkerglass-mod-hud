@@ -15,7 +15,7 @@ See [review of v1.16.9](https://github.com/tinkerglass-org/tinkerglass-mods/issu
 
 ## Verify rendering selection on Goggles 3
 
-- [ ] Verify the Direct warning, saved acknowledgement, Apply changes and reboot in the goggles and web app. Check warning label truncation. Confirm that Platform, unconfirmed Direct and startup with HUD off leave the HAL table and DJI service untouched.
+- [ ] Verify Back and Apply on hardware and save in the web app. Reopen after unconfirmed Direct, after confirmed Direct and after reverting to Platform. Check persistence after reboot and fresh consent on re-entry. Check warning label truncation. Confirm that Platform, unconfirmed Direct and startup with HUD off leave the HAL table and DJI service untouched.
 - [ ] Exercise the local surface provider on hardware. Check visibility under menus, service ownership, failure recovery, return to Platform and 60/100 Hz pacing against actual panel and DVR output.
 
 ## Measure and optimize overlay rendering (P1)

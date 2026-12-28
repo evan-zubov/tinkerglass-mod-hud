@@ -2450,8 +2450,29 @@ static int direct_requested(void) {
     return __atomic_load_n(&g_direct_requested, __ATOMIC_ACQUIRE);
 }
 
-static int choose_direct(int enabled, const char *mode, const char *accepted) {
-    return enabled && mode && accepted && !strcmp(mode, "Direct") && !strcmp(accepted, "1");
+#include "render_config.h"
+
+static char g_render_path[400];
+
+static void *repair_render_choice(void *unused) {
+    (void)unused;
+    if (reset_render_pair(g_render_path))
+        TG_LOG(H, TG_WARN, "Could not reset the saved rendering selection");
+    return NULL;
+}
+
+static enum render_choice saved_render_choice(int startup) {
+    char text[8193];
+    enum render_choice choice = read_render_pair(g_render_path, text);
+    if (choice == RENDER_RESET) {
+        /* Do not wait for config locks or flush storage on the UI init path. */
+        if (startup) {
+            pthread_t thread;
+            if (!pthread_create(&thread, NULL, repair_render_choice, NULL)) pthread_detach(thread);
+            else TG_LOG(H, TG_WARN, "Cannot start rendering settings repair");
+        } else repair_render_choice(NULL);
+    } else if (choice == RENDER_ERROR) TG_LOG(H, TG_WARN, "Cannot read rendering settings");
+    return choice;
 }
 
 #include "gfx1_surface.h"
@@ -3408,7 +3429,8 @@ static void stop_worker(void) {
 }
 
 __attribute__((visibility("default"))) void tg_mod_changed(int what) {
-    if (what != TG_CHANGED_CONFIG) return;
+    if (!(what & TG_CHANGED_CONFIG)) return;
+    if (*g_render_path) saved_render_choice(0);
     int old_tint = __atomic_load_n(&g_tint, __ATOMIC_RELAXED);
     read_config();
     int new_tint = __atomic_load_n(&g_tint, __ATOMIC_RELAXED);
@@ -3441,10 +3463,11 @@ __attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {
         snprintf(g_status_path, sizeof g_status_path, "%s/" TG_HOME_STATUS, run);
     for (int a = 1; a < 256; a++) g_recip_a[a] = (1u << 24) / (uint32_t)a;
     read_config();
-    char mode[32] = {0}, accepted[8] = {0};
-    int direct = H->cfg_get(NULL, "rendering", mode, sizeof mode) > 0 &&
-                 H->cfg_get(NULL, "direct_risk", accepted, sizeof accepted) > 0 &&
-                 choose_direct(__atomic_load_n(&g_enabled, __ATOMIC_ACQUIRE), mode, accepted);
+    enum render_choice choice = RENDER_PLATFORM;
+    if (H->path(TG_PATH_KIND_CONFIG, NULL, g_render_path, sizeof g_render_path) > 0)
+        choice = saved_render_choice(1);
+    else g_render_path[0] = 0;
+    int direct = choose_direct(__atomic_load_n(&g_enabled, __ATOMIC_ACQUIRE), choice);
     int tint = __atomic_load_n(&g_tint, __ATOMIC_RELAXED);
     TG_LOG(H, TG_INFO, "OSD colour: %s", TINTS[tint].name);
     D = H->service_get(TG_SERVICE_DISPLAY, TG_DISPLAY_VERSION);
@@ -3456,7 +3479,7 @@ __attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {
     }
     __atomic_store_n(&g_direct_requested, direct, __ATOMIC_RELEASE);
     if (direct) TG_LOG(H, TG_WARN, "Direct GFX1 may be less stable and can stop dji_arhome");
-    else if (!strcmp(mode, "Direct")) TG_LOG(H, TG_WARN, "Direct requires HUD enabled and risk accepted at startup, using Platform");
+    else if (choice == RENDER_DIRECT || choice == RENDER_RESET) TG_LOG(H, TG_WARN, "Direct requires HUD enabled and risk accepted at startup, using Platform");
     else TG_LOG(H, TG_INFO, "Rendering: Platform");
     /* the sticks, as DJI's own OSD stick gauge reads them */
     {
