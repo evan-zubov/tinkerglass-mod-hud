@@ -1,0 +1,20 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // Load the repository's pre-commit review rules without changing AGENTS.md.
+  "instructions": [".opencode/review-policy.md"],
+  "permissions": [
+    // Explicit user gate for commands that create or rewrite commits. The local plugin
+    // `.opencode/plugins/review-policy/index.ts` supplies the exact question text in
+    // the permission prompt; the policy file requires the agent to ask it first too.
+    { "action": "shell", "resource": "git commit *", "effect": "ask" },
+    { "action": "shell", "resource": "git * commit *", "effect": "ask" },
+    { "action": "shell", "resource": "git merge *", "effect": "ask" },
+    { "action": "shell", "resource": "git * merge *", "effect": "ask" },
+    { "action": "shell", "resource": "git cherry-pick *", "effect": "ask" },
+    { "action": "shell", "resource": "git * cherry-pick *", "effect": "ask" },
+    { "action": "shell", "resource": "git revert *", "effect": "ask" },
+    { "action": "shell", "resource": "git * revert *", "effect": "ask" },
+    { "action": "shell", "resource": "git rebase *", "effect": "ask" },
+    { "action": "shell", "resource": "git * rebase *", "effect": "ask" }
+  ]
+}
