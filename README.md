@@ -45,10 +45,11 @@ mods avoids colliding with the built-in `pitch_ladder` mod).
   connected aircraft is disarmed. Half a second after DJI's OSD status reports arming, the three
   tapes enter together over half a second: speed from the left screen edge, heading from the
   top, and altitude from the right, while their opacity fades from 0 to the selected **Opacity**.
-  Disarming hides them again immediately. If the arm state is unavailable (aircraft disconnected
-  or an older DJI UI without the motor status property), the tapes stay visible. Turning
-  Animation off shows the tapes at all times. The ladder, flight-path symbol and gauges are not
-  animated.
+  Disarming plays the same half-second motion in reverse: the tapes slide back out to those
+  edges and fade to transparent, then stay hidden. If the arm state is unavailable (aircraft
+  disconnected or an older DJI UI without the motor status property), the tapes stay visible.
+  Turning Animation off shows the tapes at all times. The ladder, flight-path symbol and gauges
+  are not animated.
 - Adds vertical bars below the speed and altitude pointers for battery/voltage (left, from
   pack voltage 2.5–4.2 V) and throttle stick (right) as percentages, with their labels level
   with the lower end of the tapes; they shift from the selected colour to red as the battery

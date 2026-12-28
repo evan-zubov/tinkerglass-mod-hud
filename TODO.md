@@ -33,7 +33,7 @@ See [review of v1.16.9](https://github.com/tinkerglass-org/tinkerglass-mods/issu
 
 ## Verify tape animation on Goggles 3
 
-- [ ] With Animation on, confirm the speed, altitude and heading tapes are hidden while disarmed, enter together from the left, top and right edges about 0.5 s after arming while fading to the selected Opacity, and disappear immediately on disarm. Check Platform and Direct, Aircraft and Head modes, and Animation off.
+- [ ] With Animation on, confirm the speed, altitude and heading tapes are hidden while disarmed, enter together from the left, top and right edges about 0.5 s after arming while fading to the selected Opacity, and slide back out while fading over half a second on disarm. Check Platform and Direct, Aircraft and Head modes, and Animation off.
 - [ ] Confirm the arm state follows DJI's motor status on the target firmware and keeps the tapes visible when the aircraft is disconnected or the status property is unavailable.
 
 ## Further hardware validation (P1–P2)

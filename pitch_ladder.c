@@ -90,11 +90,13 @@ typedef struct {
     uint32_t count;
 } telemetry;
 
-/* ---- Tape entry animation -------------------------------------------------- */
+/* ---- Tape animation -------------------------------------------------------- */
 /* With Animation on, the tapes are hidden while the aircraft is known disarmed. Half a second
  * after arming is observed they slide in together from their screen edges (speed from the
  * left, heading from the top, altitude from the right) while fading from 0 to the HUD's
- * selected opacity. Unknown arm state keeps them visible rather than losing the readouts. */
+ * selected opacity. Disarming plays the same motion in reverse: they slide back out to the
+ * edges and fade to 0 over half a second. Unknown arm state keeps them visible rather than
+ * losing the readouts. */
 #define TAPE_ANIM_DELAY_US 500000u
 #define TAPE_ANIM_SLIDE_US 500000u
 #define TAPE_SLIDE_X 280.f
@@ -105,34 +107,57 @@ typedef struct {
     float fade;
 } tape_anim;
 
-static tape_anim tape_anim_for(int animation, int armed, uint64_t armed_since_us, uint64_t t_us) {
-    tape_anim a = { .hidden = 0, .speed_dx = 0.f, .alt_dx = 0.f, .hdg_dy = 0.f, .fade = 1.f };
-    if (!animation || armed < 0) return a;
+/* 0 hidden, 1 fully in place. `start_p` is the visibility at the current state transition
+ * (stored in millionths, so the worker can pass it through atomics). */
+static float tape_visibility(int armed, uint64_t state_since_us, float start_p, uint64_t t_us) {
+    if (start_p < 0.f) start_p = 0.f;
+    if (start_p > 1.f) start_p = 1.f;
+    if (armed < 0) return 1.f;
     if (armed == 0) {
-        a.hidden = 1;
-        a.fade = 0.f;
-        return a;
+        if (start_p <= 0.f) return 0.f;
+        if (t_us <= state_since_us) return start_p;
+        const uint64_t elapsed = t_us - state_since_us;
+        if (elapsed >= TAPE_ANIM_SLIDE_US) return 0.f;
+        const float e = (float)elapsed / (float)TAPE_ANIM_SLIDE_US;
+        const float s = e * e * (3.f - 2.f * e);
+        return start_p * (1.f - s);
     }
-    const uint64_t start = armed_since_us + TAPE_ANIM_DELAY_US;
-    if (t_us <= start) {
-        a.hidden = 1;
-        a.fade = 0.f;
-        return a;
+    if (start_p > 0.f) {                 /* re-armed during the disarm animation */
+        if (t_us <= state_since_us) return start_p;
+        const uint64_t elapsed = t_us - state_since_us;
+        if (elapsed >= TAPE_ANIM_SLIDE_US) return 1.f;
+        const float e = (float)elapsed / (float)TAPE_ANIM_SLIDE_US;
+        const float s = e * e * (3.f - 2.f * e);
+        return start_p + (1.f - start_p) * s;
     }
+    const uint64_t start = state_since_us + TAPE_ANIM_DELAY_US;
+    if (t_us <= start) return 0.f;
     const uint64_t elapsed = t_us - start;
-    if (elapsed >= TAPE_ANIM_SLIDE_US) return a;
-    const float t = (float)elapsed / (float)TAPE_ANIM_SLIDE_US;
-    const float p = t * t * (3.f - 2.f * t);
+    if (elapsed >= TAPE_ANIM_SLIDE_US) return 1.f;
+    const float e = (float)elapsed / (float)TAPE_ANIM_SLIDE_US;
+    return e * e * (3.f - 2.f * e);
+}
+
+static tape_anim tape_anim_from_p(float p) {
+    tape_anim a = { .hidden = 0, .speed_dx = 0.f, .alt_dx = 0.f, .hdg_dy = 0.f, .fade = 1.f };
     if (p <= 0.f) {
         a.hidden = 1;
         a.fade = 0.f;
         return a;
     }
+    if (p >= 1.f) return a;
     a.fade = p;
-    a.speed_dx = -TAPE_SLIDE_X * (1.f - p);
-    a.alt_dx = TAPE_SLIDE_X * (1.f - p);
-    a.hdg_dy = -TAPE_SLIDE_Y * (1.f - p);
+    const float out = 1.f - p;
+    a.speed_dx = -TAPE_SLIDE_X * out;
+    a.alt_dx = TAPE_SLIDE_X * out;
+    a.hdg_dy = -TAPE_SLIDE_Y * out;
     return a;
+}
+
+static tape_anim tape_anim_for(int animation, int armed, uint64_t state_since_us, float start_p,
+                               uint64_t t_us) {
+    if (!animation || armed < 0) return tape_anim_from_p(1.f);
+    return tape_anim_from_p(tape_visibility(armed, state_since_us, start_p, t_us));
 }
 
 /* Smoothed tape values at one render instant, filled from the shared filter state. */
@@ -184,7 +209,8 @@ static volatile int g_det_queued;
 static void ui_detect(void *arg);
 static int g_worker_source = SRC_AIRCRAFT;
 static volatile int g_armed = -1;       /* aircraft status: -1 unknown, 0 disarmed, 1 armed */
-static uint64_t g_armed_since_us;       /* when the current armed state was first observed */
+static uint64_t g_arm_since_us;         /* when the current arm state was first observed */
+static int g_arm_from_pm;               /* tape visibility in millionths at that transition */
 
 /* Serialize config requests and the worker handoff between sessions. */
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -2474,10 +2500,22 @@ static int hud_render_current(uint32_t *px, float pitch, float roll, uint64_t pe
     int src = g_worker_source;
     int angle = src == SRC_AIRCRAFT ? __atomic_load_n(&g_angle, __ATOMIC_RELAXED) : 0;
     int gauges = __atomic_load_n(&g_gauges, __ATOMIC_RELAXED);
-    int armed = __atomic_load_n(&g_armed, __ATOMIC_ACQUIRE);
-    uint64_t armed_since = armed > 0 ? __atomic_load_n(&g_armed_since_us, __ATOMIC_RELAXED) : 0;
+    int armed;
+    uint64_t arm_since;
+    int arm_from_pm;
+    for (;;) {
+        armed = __atomic_load_n(&g_armed, __ATOMIC_ACQUIRE);
+        if (armed < 0) {
+            arm_since = 0;
+            arm_from_pm = 0;
+            break;
+        }
+        arm_since = __atomic_load_n(&g_arm_since_us, __ATOMIC_RELAXED);
+        arm_from_pm = __atomic_load_n(&g_arm_from_pm, __ATOMIC_RELAXED);
+        if (__atomic_load_n(&g_armed, __ATOMIC_ACQUIRE) == armed) break;
+    }
     tape_anim anim = tape_anim_for(__atomic_load_n(&g_animation, __ATOMIC_RELAXED),
-                                   armed, armed_since, t_us);
+                                   armed, arm_since, (float)arm_from_pm / 1000000.f, t_us);
     render(px, pitch, roll, __atomic_load_n(&g_proj, __ATOMIC_RELAXED), angle,
            __atomic_load_n(&g_span, __ATOMIC_RELAXED),
            __atomic_load_n(&g_width, __ATOMIC_RELAXED), __atomic_load_n(&g_opacity, __ATOMIC_RELAXED),
@@ -2773,8 +2811,9 @@ static void run_session(int src) {
     long long next_try = 0;
     uint64_t last_sample = 0;
     tape_state_init();
+    __atomic_store_n(&g_arm_from_pm, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_arm_since_us, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_armed, -1, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_armed_since_us, 0, __ATOMIC_RELEASE);
     float raw_pitch = 0.f, raw_roll = 0.f;
     int raw_valid = 0, have = 0, seen_push = 0;
     uint64_t last_debug = 0;
@@ -3403,7 +3442,21 @@ static void ui_detect(void *arg) {
     int arm = det_arm_state(conn);
     int old_arm = __atomic_load_n(&g_armed, __ATOMIC_RELAXED);
     if (arm != old_arm) {
-        if (arm == 1) __atomic_store_n(&g_armed_since_us, now_us(), __ATOMIC_RELAXED);
+        const uint64_t now = now_us();
+        float old_p = 0.f;
+        if (old_arm >= 0) {
+            const uint64_t old_since = __atomic_load_n(&g_arm_since_us, __ATOMIC_RELAXED);
+            const int old_pm = __atomic_load_n(&g_arm_from_pm, __ATOMIC_RELAXED);
+            old_p = tape_visibility(old_arm, old_since, (float)old_pm / 1000000.f, now);
+        }
+        float start = 0.f;
+        if (arm == 0 && old_arm == 1) start = old_p;
+        else if (arm == 1 && old_arm == 0 && old_p > 0.f) start = old_p;
+        int start_pm = (int)lrintf(start * 1000000.f);
+        if (start_pm < 0) start_pm = 0;
+        if (start_pm > 1000000) start_pm = 1000000;
+        __atomic_store_n(&g_arm_since_us, now, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_arm_from_pm, start_pm, __ATOMIC_RELAXED);
         __atomic_store_n(&g_armed, arm, __ATOMIC_RELEASE);
         TG_LOG(H, TG_INFO, "aircraft arm state: %s",
                arm == 1 ? "armed" : arm == 0 ? "disarmed" : "unknown");

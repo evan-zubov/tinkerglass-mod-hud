@@ -119,27 +119,57 @@ static void test_osd_bounds(void) {
 
 static void test_tape_animation(void) {
     const uint64_t armed = 10000000u;
-    tape_anim a = tape_anim_for(0, 0, armed, armed + 2000000u);
+    tape_anim a = tape_anim_for(0, 0, armed, 1.f, armed + 2000000u);
     assert(!a.hidden && a.fade == 1.f && a.speed_dx == 0.f && a.alt_dx == 0.f && a.hdg_dy == 0.f);
-    a = tape_anim_for(1, -1, 0, armed);
+    a = tape_anim_for(1, -1, 0, 0.f, armed);
     assert(!a.hidden && a.fade == 1.f && a.speed_dx == 0.f && a.alt_dx == 0.f && a.hdg_dy == 0.f);
-    a = tape_anim_for(1, 0, armed, armed + 2000000u);
+    a = tape_anim_for(1, 0, armed, 0.f, armed + 2000000u);
     assert(a.hidden && a.fade == 0.f);
-    a = tape_anim_for(1, 1, armed, armed + 499999u);
+    /* Arming: hidden for the 0.5 s delay, then slide and fade in over 0.5 s. */
+    a = tape_anim_for(1, 1, armed, 0.f, armed + 499999u);
     assert(a.hidden && a.fade == 0.f);
-    a = tape_anim_for(1, 1, armed, armed + 500000u);
+    a = tape_anim_for(1, 1, armed, 0.f, armed + 500000u);
     assert(a.hidden && a.fade == 0.f);
-    a = tape_anim_for(1, 1, armed, armed + 500000u + 250000u);
+    a = tape_anim_for(1, 1, armed, 0.f, armed + 500000u + 250000u);
     assert(!a.hidden && fabsf(a.fade - 0.5f) < 1e-6f);
     assert(fabsf(a.speed_dx + 140.f) < 1e-4f && fabsf(a.alt_dx - 140.f) < 1e-4f &&
            fabsf(a.hdg_dy + 120.f) < 1e-4f);
-    tape_anim early = tape_anim_for(1, 1, armed, armed + 500000u + 125000u);
+    tape_anim early = tape_anim_for(1, 1, armed, 0.f, armed + 500000u + 125000u);
     assert(!early.hidden && early.fade > 0.f && early.fade < a.fade);
     assert(early.speed_dx < a.speed_dx && early.alt_dx > a.alt_dx && early.hdg_dy < a.hdg_dy);
-    a = tape_anim_for(1, 1, armed, armed + 1000000u);
+    a = tape_anim_for(1, 1, armed, 0.f, armed + 1000000u);
     assert(!a.hidden && a.fade == 1.f && a.speed_dx == 0.f && a.alt_dx == 0.f && a.hdg_dy == 0.f);
-    a = tape_anim_for(1, 1, armed, armed + 2000000u);
+    a = tape_anim_for(1, 1, armed, 0.f, armed + 2000000u);
     assert(!a.hidden && a.fade == 1.f && a.speed_dx == 0.f && a.alt_dx == 0.f && a.hdg_dy == 0.f);
+    /* Disarming: the same half-second motion runs in reverse, then stays hidden. */
+    a = tape_anim_for(1, 0, armed, 1.f, armed);
+    assert(!a.hidden && a.fade == 1.f && a.speed_dx == 0.f && a.alt_dx == 0.f && a.hdg_dy == 0.f);
+    a = tape_anim_for(1, 0, armed, 1.f, armed + 250000u);
+    assert(!a.hidden && fabsf(a.fade - 0.5f) < 1e-6f);
+    assert(fabsf(a.speed_dx + 140.f) < 1e-4f && fabsf(a.alt_dx - 140.f) < 1e-4f &&
+           fabsf(a.hdg_dy + 120.f) < 1e-4f);
+    tape_anim out_early = tape_anim_for(1, 0, armed, 1.f, armed + 125000u);
+    tape_anim out_late = tape_anim_for(1, 0, armed, 1.f, armed + 375000u);
+    assert(!out_early.hidden && out_early.fade > 0.5f && out_late.fade > 0.f && out_late.fade < 0.5f);
+    assert(out_early.speed_dx > -140.f && out_early.speed_dx < 0.f &&
+           out_late.speed_dx < -140.f && out_late.speed_dx > -280.f);
+    assert(out_early.alt_dx > 0.f && out_early.alt_dx < 140.f &&
+           out_late.alt_dx > 140.f && out_late.alt_dx < 280.f);
+    assert(out_early.hdg_dy < 0.f && out_early.hdg_dy > -120.f &&
+           out_late.hdg_dy < -120.f && out_late.hdg_dy > -240.f);
+    a = tape_anim_for(1, 0, armed, 1.f, armed + 500000u);
+    assert(a.hidden && a.fade == 0.f);
+    a = tape_anim_for(1, 0, armed, 1.f, armed + 2000000u);
+    assert(a.hidden && a.fade == 0.f);
+    /* Interrupted motion resumes from the current visibility. */
+    a = tape_anim_for(1, 0, armed, 0.5f, armed + 250000u);
+    assert(!a.hidden && fabsf(a.fade - 0.25f) < 1e-6f);
+    assert(fabsf(a.speed_dx + 210.f) < 1e-4f && fabsf(a.alt_dx - 210.f) < 1e-4f &&
+           fabsf(a.hdg_dy + 180.f) < 1e-4f);
+    a = tape_anim_for(1, 1, armed, 0.5f, armed + 250000u);
+    assert(!a.hidden && fabsf(a.fade - 0.75f) < 1e-6f);
+    assert(fabsf(a.speed_dx + 70.f) < 1e-4f && fabsf(a.alt_dx - 70.f) < 1e-4f &&
+           fabsf(a.hdg_dy + 60.f) < 1e-4f);
 }
 
 static void test_overlay(void) {
