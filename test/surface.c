@@ -34,7 +34,15 @@ static void sleep_ms(int ms) { tick += ms * 1000; }
 #define RTLD_DEFAULT 0
 static void *mock_lookup(int scope, const char *name);
 #define dlsym mock_lookup
+static int g_arhome_owned, g_arhome_stopped_by_us, restore_calls, restore_result;
+static int mock_property_set(const char *key, const char *value) {
+    assert(!strcmp(key, "dji.arhome_service") && !strcmp(value, "1"));
+    ++restore_calls;
+    return restore_result;
+}
+#define __system_property_set mock_property_set
 #include "surface.inc"
+#undef __system_property_set
 #undef dlsym
 
 static int attach, detach, missing, result, calls, count, add_ion;
@@ -185,9 +193,20 @@ int main(int argc, char **argv) {
     assert(direct_alloc() == (fail ? -1 : 0));
     assert(step == (fail ? fail : 6));
     if (fail) return 0;
-    assert(!choose_direct(NULL, NULL) && !choose_direct("Platform", "1"));
-    assert(!choose_direct("Direct", "0") && !choose_direct("Direct", "true"));
-    assert(!choose_direct("direct", "1") && choose_direct("Direct", "1"));
+    assert(!choose_direct(1, NULL, NULL) && !choose_direct(1, "Platform", "1"));
+    assert(!choose_direct(1, "Direct", "0") && !choose_direct(1, "Direct", "true"));
+    assert(!choose_direct(1, "direct", "1") && choose_direct(1, "Direct", "1"));
+    assert(!choose_direct(0, "Direct", "1"));
+    hud_fini();
+    assert(!restore_calls);
+    g_arhome_owned = g_arhome_stopped_by_us = 1;
+    hud_fini();
+    hud_fini();
+    assert(restore_calls == 1);
+    g_arhome_stopped_by_us = 1;
+    restore_result = -1;
+    hud_fini();
+    assert(restore_calls == 2);
     test_hal();
     g_direct_requested = 1;
     test_hal();

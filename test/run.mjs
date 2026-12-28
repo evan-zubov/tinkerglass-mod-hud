@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Build the production routines without Android headers or DJI libraries.
 import { readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
+import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -17,6 +18,20 @@ function section(begin, end, srcText = src) {
     if (i < 0 || j < 0) throw Error("Missing section " + begin);
     return src.slice(i, j);
 }
+// Guard the user-visible opt-in and scheduling decisions from review #13.
+const manifest = JSON.parse(readFileSync(join(root, "mod.json"), "utf8"));
+const { rendering, direct_risk } = manifest.config;
+assert.equal(rendering.default, "Platform");
+assert.equal(direct_risk.default, false);
+assert.deepEqual(direct_risk.when.rendering, ["Direct"]);
+for (const text of [manifest.summary, direct_risk.label, rendering.help]) {
+    assert.match(text, /HAL/);
+    assert.match(text, /dji_arhome/);
+}
+assert.doesNotMatch(src + provider, /SCHED_FIFO|SCHED_RR/);
+assert.match(src, /target_policy = SCHED_OTHER/);
+assert.doesNotMatch(src.slice(src.indexOf("int tg_mod_init(")),
+                    /wait_prop|arhome_|__system_property_set/);
 const code = [
     section("#define CARD_W", "#define CARD_X"),
     section("#define STALL_MS", "#define OE_MIN_CUTOFF"),
@@ -44,6 +59,8 @@ try {
         section("static int g_direct_requested;", '#include "gfx1_surface.h"'),
         section("typedef struct { const char *name; void *attach", '__attribute__((visibility("default")))\nint duss_hal_device_open', provider),
         section("typedef struct __attribute__((packed))", "static volatile int g_arhome_owned", provider),
+        section("static int arhome_request_restore(", "static void arhome_give(", provider),
+        section("static void hud_fini(", "static int direct_pop(", provider),
         section("static int direct_alloc(", "/* dji_arhome's live", provider),
         section("static int direct_set_enabled(", "static int hud_irq_read(", provider),
         section("struct hud_surface {", "static hud_surface *local_acquire", provider),

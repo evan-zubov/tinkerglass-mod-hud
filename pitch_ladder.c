@@ -160,7 +160,7 @@ static const struct {
     [LADDER_ACTIVE_AIRCRAFT] = { "green", "On", "Aircraft attitude" },
     [LADDER_ACTIVE_HEAD] = { "green", "On", "Head-referenced horizon" },
     [LADDER_FALLBACK] = { "amber", "Platform", "Direct unavailable. Using core.display." },
-    [LADDER_DIRECT] = { "amber", "Direct", "Experimental GFX1. May be less stable." },
+    [LADDER_DIRECT] = { "amber", "Direct", "May be less stable. Changes HAL and can stop dji_arhome." },
     [LADDER_NO_CARD] = { "amber", "No overlay", "Overlay busy or unavailable" },
     [LADDER_NO_DISPLAY] = { "amber", "No overlay", "core.display is not loaded" },
 };
@@ -2450,8 +2450,8 @@ static int direct_requested(void) {
     return __atomic_load_n(&g_direct_requested, __ATOMIC_ACQUIRE);
 }
 
-static int choose_direct(const char *mode, const char *accepted) {
-    return mode && accepted && !strcmp(mode, "Direct") && !strcmp(accepted, "1");
+static int choose_direct(int enabled, const char *mode, const char *accepted) {
+    return enabled && mode && accepted && !strcmp(mode, "Direct") && !strcmp(accepted, "1");
 }
 
 #include "gfx1_surface.h"
@@ -3444,7 +3444,7 @@ __attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {
     char mode[32] = {0}, accepted[8] = {0};
     int direct = H->cfg_get(NULL, "rendering", mode, sizeof mode) > 0 &&
                  H->cfg_get(NULL, "direct_risk", accepted, sizeof accepted) > 0 &&
-                 choose_direct(mode, accepted);
+                 choose_direct(__atomic_load_n(&g_enabled, __ATOMIC_ACQUIRE), mode, accepted);
     int tint = __atomic_load_n(&g_tint, __ATOMIC_RELAXED);
     TG_LOG(H, TG_INFO, "OSD colour: %s", TINTS[tint].name);
     D = H->service_get(TG_SERVICE_DISPLAY, TG_DISPLAY_VERSION);
@@ -3456,7 +3456,7 @@ __attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {
     }
     __atomic_store_n(&g_direct_requested, direct, __ATOMIC_RELEASE);
     if (direct) TG_LOG(H, TG_WARN, "Direct GFX1 may be less stable and can stop dji_arhome");
-    else if (!strcmp(mode, "Direct")) TG_LOG(H, TG_WARN, "Direct risk not accepted, using Platform");
+    else if (!strcmp(mode, "Direct")) TG_LOG(H, TG_WARN, "Direct requires HUD enabled and risk accepted at startup, using Platform");
     else TG_LOG(H, TG_INFO, "Rendering: Platform");
     /* the sticks, as DJI's own OSD stick gauge reads them */
     {

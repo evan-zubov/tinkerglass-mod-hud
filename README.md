@@ -106,7 +106,8 @@ The panel clock drives the filters. Display and recording cadence depend on DJI'
 
 **Direct** is experimental and may be less stable. A display failure can leave both
 eyepieces black. With the aircraft grounded and motors off, select **Rendering → Direct**,
-enable **Accept instability risk**, select **Apply changes** and reboot. The acknowledgement
+enable **HUD** and **Accept instability risk (HAL edit, dji_arhome stop)**, select
+**Apply changes** and reboot. The acknowledgement
 is saved. Without it, Direct stays inactive. To revert, select **Platform**, apply and
 reboot. Verify both displays and menus before flying.
 
@@ -159,13 +160,17 @@ frames requires instrumentation in TinkerGlass.
 ### What Direct changes
 
 The preload exports hooks for `duss_hal_initialize` and `duss_hal_device_open`.
-In Platform mode they forward calls unchanged. Direct can add the ION allocator
+In Platform mode or with HUD off at startup they forward calls unchanged. Enabling HUD
+later in that session uses Platform until the next restart. Direct can add the ION allocator
 to the HAL device table at process startup. On first valid telemetry it requests
 GFX1 (plane 6) and may stop `dji_arhome` via `dji.arhome_service`. Three ION buffers
 are retained for the process lifetime. An ownership marker records a service stop.
 Restarting the service in a live session can reorder DJI layers, so disabling the HUD
 or falling back after a successful acquisition releases the plane but can leave
-the service stopped until process exit or reboot. Platform ignores legacy markers.
+the service stopped until process exit or reboot. On normal exit the destructor
+requests restoration once without polling for confirmation. The property call itself
+can block. Forced termination can skip cleanup. The ownership marker stays until
+a later Direct session checks the service. Platform ignores legacy markers.
 After changing modes or upgrading, reboot and check both eyepieces, Album, menus
 and FC OSD on the ground. If anything is abnormal, restore stock operation.
 

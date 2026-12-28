@@ -13,9 +13,9 @@ See [review of v1.16.9](https://github.com/tinkerglass-org/tinkerglass-mods/issu
 - [ ] Measure release latency against 100 ms and verify the 50 ms initialization target with unresponsive core.hub and idle UI. Check actual SCHED_OTHER and nice values after switching HUD (0) ↔ DVR (+2).
 - [ ] Measure overlay consumption and UI presentation against the recorded ladder cadence. Compare with a matched direct-plane run before deciding on a platform API extension.
 
-## 1.16.14 — Verify rendering selection on Goggles 3
+## Verify rendering selection on Goggles 3
 
-- [ ] Verify the Direct warning, saved acknowledgement, Apply changes and reboot in the goggles and web app. Confirm that Platform and unconfirmed Direct leave the HAL table and DJI service untouched.
+- [ ] Verify the Direct warning, saved acknowledgement, Apply changes and reboot in the goggles and web app. Check warning label truncation. Confirm that Platform, unconfirmed Direct and startup with HUD off leave the HAL table and DJI service untouched.
 - [ ] Exercise the local surface provider on hardware. Check visibility under menus, service ownership, failure recovery, return to Platform and 60/100 Hz pacing against actual panel and DVR output.
 
 ## Measure and optimize overlay rendering (P1)
@@ -24,7 +24,7 @@ See [review of v1.16.9](https://github.com/tinkerglass-org/tinkerglass-mods/issu
 - [ ] Check for per-frame allocations and stale pixels after moving or hiding elements on hardware.
 - [ ] Measure idle wakeups and redundant rendering when the UI stalls. Evaluate a lower wakeup rate without breaking freshness or visibility checks.
 
-## 1.16.15 — Compare scheduling and recording quality (P1)
+## Compare scheduling and recording quality (P1)
 
 - [ ] Compare SCHED_OTHER at nice 0 and -3 for HUD against nice +2 for DVR. Test switching both ways. Select the least aggressive setting that meets measured performance needs.
 - [ ] Compare HUD off, archived v1.16.9 GFX1 results and the new overlay at 1080p60 and 1080p100, each with DVR on and off. Record firmware, TinkerGlass build, HUD tag and commit for each run. Flag missing baseline data.
@@ -35,7 +35,7 @@ See [review of v1.16.9](https://github.com/tinkerglass-org/tinkerglass-mods/issu
 - [ ] Test on Goggles 3 with firmware 01.00.1600 and the target TinkerGlass build. Complete 10 cold starts, 20 HUD on/off cycles and 10 TinkerGlass stop/start cycles. Check startup health and dji_arhome state throughout.
 - [ ] Test upgrade, uninstall and reinstall. Verify Album, menus, proximity sensor, both physical displays, overlay contention and stock OSD recovery. Check the eyepieces directly even when screenshots look correct.
 - [ ] Document measured output timing and DVR trade-offs for both modes after hardware validation.
-- [ ] Run host and layer tests, the target build and strict source and archive checks. Review the release diff and map each of the seven findings to a fix or documented rationale.
+- [ ] Repeat host, layer, target and strict checks on the final release candidate. Review its diff against [the issue 13 assessment](docs/review-13.md).
 - [ ] Decide whether stability and performance justify Beta. Follow AGENTS.md for versioning and rollback. Once authorized, publish the release and submit its exact archive for fresh maintainer review.
 
 ## Longer term — Platform support

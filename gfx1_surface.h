@@ -187,14 +187,21 @@ static void arhome_claim(void) {
     else TG_LOG(H, TG_INFO, "direct plane: GFX1 free (dji_arhome was already stopped)");
 }
 
-static void arhome_give(void) {
+/* Shared ownership check. Only the worker may poll init for confirmation. */
+static int arhome_request_restore(void) {
     int owned = __atomic_exchange_n(&g_arhome_owned, 0, __ATOMIC_ACQ_REL);
     int stopped = __atomic_exchange_n(&g_arhome_stopped_by_us, 0, __ATOMIC_ACQ_REL);
-    if (!owned && !stopped) return;
-    int ok = __system_property_set("dji.arhome_service", "1") == 0 &&
+    if (!owned && !stopped) return 0;
+    return __system_property_set("dji.arhome_service", "1") == 0 ? 1 : -1;
+}
+
+static void arhome_give(void) {
+    int requested = arhome_request_restore();
+    if (!requested) return;
+    int ok = requested > 0 &&
              wait_prop("init.svc.dji_arhome", "running", 50) == 0;
     if (ok) {
-        if ((owned || stopped) && g_arhome_marker[0]) unlink(g_arhome_marker);
+        if (g_arhome_marker[0]) unlink(g_arhome_marker);
         TG_LOG(H, TG_INFO, "direct plane: dji_arhome restored");
     } else {
         TG_LOG(H, TG_WARN, "direct plane: could not restore dji_arhome");
@@ -213,7 +220,9 @@ static void arhome_recover(void) {
 }
 
 __attribute__((destructor)) static void hud_fini(void) {
-    arhome_give();
+    /* Best effort only. No sleep, polling, file I/O or logging at teardown.
+     * Keep the marker until a later Direct session confirms the service state. */
+    (void)arhome_request_restore();
 }
 
 static int direct_pop(void *inst, int8_t plane, void *fb, void *user) {
