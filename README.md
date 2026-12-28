@@ -63,7 +63,8 @@ mods avoids colliding with the built-in `pitch_ladder` mod).
   `orange` (`#FF9A28`) or `white` (DJI's white). The plugin applies it to its own HUD and
   interposes `EwLoadResource` to recolour DJI's original flight-controller OSD atlases
   (`MxDisplayPort{BF,INAV}{HD,Auto}Font`) on the fly; changing the setting live reloads the
-  DisplayPort view. White passes DJI's atlases through untouched. Don't combine with another
+  DisplayPort view with a fresh tinted atlas, so the flight-controller OSD recolours together
+  with the HUD without a reboot. White passes DJI's atlases through untouched. Don't combine with another
   mod that interposes `EwLoadResource`/`DuDisplayPortView_onConfigChanged` for the same OSD
   atlases (e.g. a modified OSD Fonts build) — only one plugin should own that hook.
   The goggles' own corner readouts (`DuFontOSDFontSize*`, e.g. battery/timer) use 8-bit

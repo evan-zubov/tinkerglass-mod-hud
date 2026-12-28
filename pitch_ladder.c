@@ -3214,7 +3214,8 @@ typedef struct {
     int color;
 } tinted_atlas;
 
-static tinted_atlas g_tat[TINT_ATLASES];
+static tinted_atlas *g_tat;             /* current generation; old ones stay alive for the engine */
+static int g_tat_color = -1;            /* colour g_tat serves, -1 when none is current */
 static const void *g_tint_stock[TINT_ATLASES];
 static int g_tint_stock_ready;
 static void *g_tint_view;               /* the live DisplayPort view, NULL once destroyed */
@@ -3229,10 +3230,23 @@ static void tint_stock_resolve(void) {
     }
 }
 
+/* A fresh generation gives Embedded Wizard a new XBmpRes pointer, so its resource cache
+ * misses and the frames are decoded again with the new tint instead of reusing the old
+ * surfaces. Previous generations stay allocated because the UI may still draw them. */
+static int tint_new_generation(int color) {
+    tinted_atlas *fresh = calloc(TINT_ATLASES, sizeof *fresh);
+    if (!fresh) return 0;
+    g_tat = fresh;
+    g_tat_color = color;
+    return 1;
+}
+
 static int tint_build_atlas(int i, int color) {
+    if (!g_tat || g_tat_color != color) {
+        if (!tint_new_generation(color)) return 0;
+    }
     tinted_atlas *a = &g_tat[i];
     if (a->built && a->color == color) return a->stream != NULL;
-    free(a->stream);
     memset(a, 0, sizeof *a);
     a->built = 1;
     a->color = color;
@@ -3329,6 +3343,10 @@ __attribute__((visibility("default"))) void DuDisplayPortView__Done(void *view) 
 
 static void tint_reload_view_ui(void *arg) {
     (void)arg;
+    /* UI thread: invalidate the current generation before asking the view to reload, so the
+     * next EwLoadResource hands it a new XBmpRes rather than the cached old-colour surfaces. */
+    g_tat = NULL;
+    g_tat_color = -1;
     void *view = __atomic_load_n(&g_tint_view, __ATOMIC_ACQUIRE);
     void (*real)(void *) = (void (*)(void *))dlsym(RTLD_NEXT, "DuDisplayPortView_onConfigChanged");
     if (view && real) real(view);

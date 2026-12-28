@@ -59,7 +59,7 @@ const code = [
     section("#define ALT_VEL_TAU_S", "/* ---- Filter state"),
     section("enum { TINT_GREEN", "static volatile int g_tint"),
     section("typedef struct {                        /* ewextbmp.h XBmpFrameRes", "static void tint_stock_resolve(void)"),
-    section("static int tint_build_atlas(", '__attribute__((visibility("default"))) void *EwLoadResource'),
+    section("static int tint_new_generation(", '__attribute__((visibility("default"))) void *EwLoadResource'),
     section("static int hud_priority_value(", "static int hud_priority_mode("),
     section("static unsigned overlay_write(", "static void overlay_end(")
 ].join("\n");

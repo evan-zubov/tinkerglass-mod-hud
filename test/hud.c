@@ -278,8 +278,9 @@ static void test_tint(void) {
     g_tint_stock[0] = &variant;
 
     for (int k = 0; k < 7; k++) {
-        free(g_tat[0].stream);
-        memset(&g_tat[0], 0, sizeof g_tat[0]);
+        free(g_tat);
+        g_tat = NULL;
+        g_tat_color = -1;
         frame.pixel1 = 0;
         bmp.pixel1 = stream;
         mock_stream_addr = stream;
@@ -300,11 +301,26 @@ static void test_tint(void) {
         }
         int ok = tint_build_atlas(0, TINT_GREEN);
         assert(ok == (k == 0 || k == 6));
-        assert(ok ? g_tat[0].stream != NULL : g_tat[0].stream == NULL);
+        assert(g_tat && (ok ? g_tat[0].stream != NULL : g_tat[0].stream == NULL));
         free(offset_stream);
     }
+    /* Same colour reuses the generation; a new colour gets a fresh one and XBmpRes pointer. */
+    frame.pixel1 = 0;
+    bmp.pixel1 = stream;
+    mock_stream_addr = stream;
+    mock_stream_len = slen;
+    tinted_atlas *green_generation = g_tat;
+    const void *green_variant = &g_tat[0].variant;
+    assert(tint_build_atlas(0, TINT_GREEN));
+    assert(&g_tat[0].variant == green_variant);
+    assert(tint_build_atlas(0, TINT_ORANGE));
+    assert(g_tat != green_generation && &g_tat[0].variant != green_variant);
+    assert(g_tat[0].stream && g_tat[0].color == TINT_ORANGE);
+    free(green_generation);
     free(g_tat[0].stream);
-    memset(&g_tat[0], 0, sizeof g_tat[0]);
+    free(g_tat);
+    g_tat = NULL;
+    g_tat_color = -1;
     free(back);
     free(stream);
 }

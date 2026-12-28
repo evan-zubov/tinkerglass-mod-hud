@@ -36,6 +36,10 @@ See [review of v1.16.9](https://github.com/tinkerglass-org/tinkerglass-mods/issu
 - [ ] With Animation on, confirm the speed, altitude and heading tapes are hidden while disarmed, enter together from the left, top and right edges about 1 s after arming while fading to the selected Opacity, and slide back out while fading over half a second on disarm. Confirm Hide OSD Sources keeps the FC's heading, speed and altitude elements hidden while the HUD tapes are offscreen or moving, and that they do not flash through during the arming screen. Check the Speed Tape, Altitude Tape and Heading Tape switches with Hide OSD Sources, Platform and Direct, Aircraft and Head modes, and Animation off.
 - [ ] Confirm the arm state follows DJI's motor status on the target firmware and keeps the tapes visible when the aircraft is disconnected or the status property is unavailable.
 
+## Verify live OSD colour switching on Goggles 3
+
+- [ ] Change the OSD colour between green, orange and white while an aircraft OSD is active and confirm both the HUD and the remaining flight-controller OSD recolour without a reboot.
+
 ## Further hardware validation (P1–P2)
 
 - [ ] Test on Goggles 3 with firmware 01.00.1600 and the target TinkerGlass build. Complete 10 cold starts, 20 HUD on/off cycles and 10 TinkerGlass stop/start cycles. Check startup health and dji_arhome state throughout.
