@@ -4,6 +4,9 @@ A standalone [TinkerGlass](https://github.com/tinkerglass-org/tinkerglass) mod f
 Goggles 3. It displays flight attitude, speed, altitude, heading, battery and throttle
 over the FPV view.
 
+**Beta.** Platform is the default renderer. Experimental Direct can stop
+`dji_arhome` and cause a black screen. Read [Rendering and CPU priority](#rendering-and-cpu-priority) before enabling it.
+
 **Upgrading from 1.16.8** — CPU Priority now defaults to HUD. The former VIDEO
 option is called DVR. TinkerGlass can reset an obsolete enum value to the new
 default, so select DVR after upgrading if you prefer the recording profile.
@@ -106,7 +109,7 @@ The panel clock drives the filters. Display and recording cadence depend on DJI'
 
 **Direct** is experimental and may be less stable. A display failure can leave both
 eyepieces black. With the aircraft grounded and motors off, select **Rendering → Direct**,
-enable **HUD** and **Accept instability risk (HAL edit, dji_arhome stop)**, select
+enable **HUD** and **Accept risk (HAL, dji_arhome stop)**, select
 **Apply changes** and reboot. A confirmed Direct selection survives restarts.
 Saving Direct without acknowledgement restores Platform. Saving Platform clears the
 acknowledgement, so selecting Direct again requires a fresh confirmation. For CLI or

@@ -15,7 +15,7 @@ See [review of v1.16.9](https://github.com/tinkerglass-org/tinkerglass-mods/issu
 
 ## Verify rendering selection on Goggles 3
 
-- [ ] Fix the clipped Direct warning in the goggles console and verify the full message with and without focus. See [settings test](docs/settings-1.16.16.md).
+- [ ] Verify the shortened Direct risk label with and without focus on Goggles 3. See [settings test](docs/settings-1.16.16.md).
 - [ ] Check the web app save flow and immediate reopening before the watcher runs. Confirm that Platform, unconfirmed Direct and startup with HUD off leave the HAL table and DJI service untouched.
 - [ ] Exercise the local surface provider on hardware. Check visibility under menus, service ownership, failure recovery, return to Platform and 60/100 Hz pacing against actual panel and DVR output.
 
@@ -31,13 +31,11 @@ See [review of v1.16.9](https://github.com/tinkerglass-org/tinkerglass-mods/issu
 - [ ] Compare HUD off, archived v1.16.9 GFX1 results and the new overlay at 1080p60 and 1080p100, each with DVR on and off. Record firmware, TinkerGlass build, HUD tag and commit for each run. Flag missing baseline data.
 - [ ] Measure HUD worker and dji_glasses CPU use, render and copy times including P95/P99, actual HUD cadence and telemetry latency. Check DVR timestamps, dropped and duplicate frames, and HUD motion at the recording's actual frame rate.
 
-## 1.17.0 — Validate and prepare for review (P1–P2)
+## Further hardware validation (P1–P2)
 
 - [ ] Test on Goggles 3 with firmware 01.00.1600 and the target TinkerGlass build. Complete 10 cold starts, 20 HUD on/off cycles and 10 TinkerGlass stop/start cycles. Check startup health and dji_arhome state throughout.
 - [ ] Test upgrade, uninstall and reinstall. Verify Album, menus, proximity sensor, both physical displays, overlay contention and stock OSD recovery. Check the eyepieces directly even when screenshots look correct.
 - [ ] Document measured output timing and DVR trade-offs for both modes after hardware validation.
-- [ ] Repeat host, layer, target and strict checks on the final release candidate. Review its diff against [the issue 13 assessment](docs/review-13.md).
-- [ ] Decide whether stability and performance justify Beta. Follow AGENTS.md for versioning and rollback. Once authorized, publish the release and submit its exact archive for fresh maintainer review.
 
 ## Longer term — Platform support
 
