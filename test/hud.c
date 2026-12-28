@@ -117,6 +117,31 @@ static void test_osd_bounds(void) {
     g_presented = 0;
 }
 
+static void test_tape_animation(void) {
+    const uint64_t armed = 10000000u;
+    tape_anim a = tape_anim_for(0, 0, armed, armed + 2000000u);
+    assert(!a.hidden && a.fade == 1.f && a.speed_dx == 0.f && a.alt_dx == 0.f && a.hdg_dy == 0.f);
+    a = tape_anim_for(1, -1, 0, armed);
+    assert(!a.hidden && a.fade == 1.f && a.speed_dx == 0.f && a.alt_dx == 0.f && a.hdg_dy == 0.f);
+    a = tape_anim_for(1, 0, armed, armed + 2000000u);
+    assert(a.hidden && a.fade == 0.f);
+    a = tape_anim_for(1, 1, armed, armed + 499999u);
+    assert(a.hidden && a.fade == 0.f);
+    a = tape_anim_for(1, 1, armed, armed + 500000u);
+    assert(a.hidden && a.fade == 0.f);
+    a = tape_anim_for(1, 1, armed, armed + 500000u + 250000u);
+    assert(!a.hidden && fabsf(a.fade - 0.5f) < 1e-6f);
+    assert(fabsf(a.speed_dx + 140.f) < 1e-4f && fabsf(a.alt_dx - 140.f) < 1e-4f &&
+           fabsf(a.hdg_dy + 120.f) < 1e-4f);
+    tape_anim early = tape_anim_for(1, 1, armed, armed + 500000u + 125000u);
+    assert(!early.hidden && early.fade > 0.f && early.fade < a.fade);
+    assert(early.speed_dx < a.speed_dx && early.alt_dx > a.alt_dx && early.hdg_dy < a.hdg_dy);
+    a = tape_anim_for(1, 1, armed, armed + 1000000u);
+    assert(!a.hidden && a.fade == 1.f && a.speed_dx == 0.f && a.alt_dx == 0.f && a.hdg_dy == 0.f);
+    a = tape_anim_for(1, 1, armed, armed + 2000000u);
+    assert(!a.hidden && a.fade == 1.f && a.speed_dx == 0.f && a.alt_dx == 0.f && a.hdg_dy == 0.f);
+}
+
 static void test_overlay(void) {
     size_t bytes = sizeof(tg_popup_hdr) + CARD_W * CARD_H * 4;
     tg_popup_hdr *sdk = calloc(1, bytes), *h = g_ov.map = calloc(1, bytes);
@@ -221,6 +246,7 @@ int main(void) {
     test_codec();
     test_tint();
     test_overlay_lifecycle();
+    test_tape_animation();
     test_osd();
     test_osd_bounds();
     test_overlay();

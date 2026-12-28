@@ -73,6 +73,7 @@ enum { SRC_AIRCRAFT, SRC_HEAD };
 static int g_enabled = 1, g_span = 30, g_width = 50, g_opacity = 100, g_gauges = 1, g_labels = 1, g_source = SRC_AIRCRAFT;
 static int g_flip_pitch = 0, g_flip_roll = 0, g_angle = 0;
 static int g_hide_sources = 1;          /* hide duplicated FC OSD sources from DJI's draw */
+static int g_animation = 1;             /* hide the tapes while disarmed, animate in after arming */
 
 /* OSD tape readouts, written by the OSD interposer (under g_osd_mu) and read by the renderer. */
 enum { SPEED_UNIT_KMH = 0, SPEED_UNIT_MPH, SPEED_UNIT_MS, SPEED_UNIT_FTS, SPEED_UNIT_UNKNOWN };
@@ -88,6 +89,51 @@ typedef struct {
     uint64_t at, pitch_at, roll_at;
     uint32_t count;
 } telemetry;
+
+/* ---- Tape entry animation -------------------------------------------------- */
+/* With Animation on, the tapes are hidden while the aircraft is known disarmed. Half a second
+ * after arming is observed they slide in together from their screen edges (speed from the
+ * left, heading from the top, altitude from the right) while fading from 0 to the HUD's
+ * selected opacity. Unknown arm state keeps them visible rather than losing the readouts. */
+#define TAPE_ANIM_DELAY_US 500000u
+#define TAPE_ANIM_SLIDE_US 500000u
+#define TAPE_SLIDE_X 280.f
+#define TAPE_SLIDE_Y 240.f
+typedef struct {
+    int hidden;
+    float speed_dx, alt_dx, hdg_dy;
+    float fade;
+} tape_anim;
+
+static tape_anim tape_anim_for(int animation, int armed, uint64_t armed_since_us, uint64_t t_us) {
+    tape_anim a = { .hidden = 0, .speed_dx = 0.f, .alt_dx = 0.f, .hdg_dy = 0.f, .fade = 1.f };
+    if (!animation || armed < 0) return a;
+    if (armed == 0) {
+        a.hidden = 1;
+        a.fade = 0.f;
+        return a;
+    }
+    const uint64_t start = armed_since_us + TAPE_ANIM_DELAY_US;
+    if (t_us <= start) {
+        a.hidden = 1;
+        a.fade = 0.f;
+        return a;
+    }
+    const uint64_t elapsed = t_us - start;
+    if (elapsed >= TAPE_ANIM_SLIDE_US) return a;
+    const float t = (float)elapsed / (float)TAPE_ANIM_SLIDE_US;
+    const float p = t * t * (3.f - 2.f * t);
+    if (p <= 0.f) {
+        a.hidden = 1;
+        a.fade = 0.f;
+        return a;
+    }
+    a.fade = p;
+    a.speed_dx = -TAPE_SLIDE_X * (1.f - p);
+    a.alt_dx = TAPE_SLIDE_X * (1.f - p);
+    a.hdg_dy = -TAPE_SLIDE_Y * (1.f - p);
+    return a;
+}
 
 /* Smoothed tape values at one render instant, filled from the shared filter state. */
 typedef struct {
@@ -137,6 +183,8 @@ static volatile int g_det_cam = -1, g_det_aspect = -1;
 static volatile int g_det_queued;
 static void ui_detect(void *arg);
 static int g_worker_source = SRC_AIRCRAFT;
+static volatile int g_armed = -1;       /* aircraft status: -1 unknown, 0 disarmed, 1 armed */
+static uint64_t g_armed_since_us;       /* when the current armed state was first observed */
 
 /* Serialize config requests and the worker handoff between sessions. */
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -199,6 +247,8 @@ static inline int clear_four(const uint32_t *p) {
 typedef struct {
     uint32_t *px;
     int w, h;
+    int dx, dy;                     /* current layer translation (tapes slide in) */
+    float fade;                     /* current layer opacity multiplier, 0..1 */
 } canvas;
 
 /* Per-row 16-pixel-block occupancy of the current frame (sparse clear and overlay updates). */
@@ -266,7 +316,18 @@ static inline void blend_pixel(uint32_t *p, unsigned sr, unsigned sg, unsigned s
     }
 }
 
+static inline unsigned layer_alpha(const canvas *c, unsigned as) {
+    if (c->fade < 1.f) {
+        if (c->fade <= 0.f) return 0;
+        as = (unsigned)((float)as * c->fade + 0.5f);
+    }
+    return as;
+}
+
 static inline void plot_pixel(canvas *c, int x, int y, unsigned sr, unsigned sg, unsigned sb, unsigned as) {
+    as = layer_alpha(c, as);
+    x += c->dx;
+    y += c->dy;
     if ((unsigned)x >= (unsigned)c->w || (unsigned)y >= (unsigned)c->h || as == 0) return;
     blend_pixel(&c->px[(size_t)y * (size_t)c->w + (size_t)x], sr, sg, sb, as);
     g_row_bits[y] |= 1ULL << (x >> 4);
@@ -275,6 +336,10 @@ static inline void plot_pixel(canvas *c, int x, int y, unsigned sr, unsigned sg,
 /* One horizontal run of the same colour: touches the row occupancy once and skips overhead
  * for the dense spans inside the arrow fills and gauge fills. */
 static inline void fill_run(canvas *c, int y, int x0, int x1, unsigned sr, unsigned sg, unsigned sb, unsigned as) {
+    as = layer_alpha(c, as);
+    y += c->dy;
+    x0 += c->dx;
+    x1 += c->dx;
     if (x0 < 0) x0 = 0;
     if (x1 > c->w) x1 = c->w;
     if (x1 <= x0 || y < 0 || y >= c->h || as == 0) return;
@@ -332,6 +397,7 @@ static inline void stroke_alpha4(unsigned as[4], int first, float line, float r,
 #endif
 
 static void segment(canvas *c, float x0, float y0, float x1, float y1, float th, const ink *in) {
+    if (c->fade <= 0.f) return;
     float dx = x1 - x0, dy = y1 - y0, len2 = dx * dx + dy * dy;
     float r = th * 0.5f;
     if (len2 < 1e-6f) {                      /* a dot */
@@ -396,20 +462,25 @@ static void segment(canvas *c, float x0, float y0, float x1, float y1, float th,
         uint64_t bmask = 0;
         for (int k = ka; k <= kb && nx < 16; k++) {
             float cov = r + 0.5f - fabsf((float)k + 0.5f - x0);
-            unsigned as = ink_alpha(in, cov);
+            unsigned as = layer_alpha(c, ink_alpha(in, cov));
             if (!as) continue;
-            xs[nx] = k;
+            int sx = k + c->dx;
+            if ((unsigned)sx >= (unsigned)c->w) continue;
+            xs[nx] = sx;
             asv[nx++] = as;
-            bmask |= 1ULL << (k >> 4);
+            bmask |= 1ULL << (sx >> 4);
         }
-        if (nx > 0 && bj1 >= bj0) {
+        int sy0 = bj0 + c->dy, sy1 = bj1 + c->dy;
+        if (sy0 < 0) sy0 = 0;
+        if (sy1 >= c->h) sy1 = c->h - 1;
+        if (nx > 0 && sy1 >= sy0) {
             const unsigned sr = in->r8, sg = in->g8, sb = in->b8;
 #if HUD_NEON
             uint32_t colors[16];
             for (int q = 0; q < nx; q++)
                 colors[q] = (asv[q] << 24) | (sr << 16) | (sg << 8) | sb;
 #endif
-            for (int i = bj0; i <= bj1; i++) {
+            for (int i = sy0; i <= sy1; i++) {
                 g_row_bits[i] |= bmask;
                 uint32_t *row = &c->px[(size_t)i * (size_t)c->w];
                 int q = 0;
@@ -1105,8 +1176,9 @@ static void heading_tape(canvas *c, int valid, float hdg, const char *value, flo
  * inner end pointing at the horizon, small numbers just outside the outer ends, and the fixed
  * waterline symbol (a circle on a line, with a tick above it) in the middle. */
 static void render(uint32_t *px, float pitch, float roll, int proj_idx, int angle, int span, int width, int opacity, int labels,
-                   int gauges, int batt, int thr, const tape_view *tv, uint64_t *clear_bits) {
-    canvas c = { px, CARD_W, CARD_H };
+                   int gauges, int batt, int thr, const tape_view *tv, const tape_anim *anim,
+                   uint64_t *clear_bits) {
+    canvas c = { px, CARD_W, CARD_H, 0, 0, 1.f };
     /* Keep the reusable picture transparent without rewriting all 4 MB every frame: clear only
      * the 16-pixel blocks the previous frame actually touched in this buffer. */
     if (clear_bits) {
@@ -1225,34 +1297,44 @@ static void render(uint32_t *px, float pitch, float roll, int proj_idx, int angl
 
     /* F-16 style scrolling tapes: airspeed left, altitude right, heading across the top.
      * The values arrive already interpolated and filtered at the panel cadence; a tape
-     * without a readout shows its fixed pointer with dashes rather than stale numbers. */
-    char tape_text[32];
-    tape_scale sc;
-    int spd_ok = tv && tv->speed_ok;
-    int spd_unit = tv ? tv->speed_unit : SPEED_UNIT_UNKNOWN;
-    float spd = tv ? tv->speed : 0.f;
-    speed_scale_for(spd_unit, &sc);
-    if (spd_ok) snprintf(tape_text, sizeof tape_text, "%d", (int)lrintf(spd));
-    vertical_tape(&c, 162.f, 120.f, -1, 0, spd_ok, spd, &sc,
-                  spd_ok ? tape_text : "---", lh);
+     * without a readout shows its fixed pointer with dashes rather than stale numbers.
+     * Animation draws each tape through a translated and faded copy of the canvas. */
+    if (!anim || !anim->hidden) {
+        char tape_text[32];
+        tape_scale sc;
+        canvas tc = c;
+        if (anim) tc.fade = anim->fade;
+        int spd_ok = tv && tv->speed_ok;
+        int spd_unit = tv ? tv->speed_unit : SPEED_UNIT_UNKNOWN;
+        float spd = tv ? tv->speed : 0.f;
+        speed_scale_for(spd_unit, &sc);
+        if (spd_ok) snprintf(tape_text, sizeof tape_text, "%d", (int)lrintf(spd));
+        tc.dx = anim ? (int)lrintf(anim->speed_dx) : 0;
+        tc.dy = 0;
+        vertical_tape(&tc, 162.f, 120.f, -1, 0, spd_ok, spd, &sc,
+                      spd_ok ? tape_text : "---", lh);
 
-    int alt_ok = tv && tv->alt_ok;
-    int alt_dec = tv ? tv->alt_dec : 0;
-    int alt_unit = tv ? tv->alt_unit : ALT_UNIT_UNKNOWN;
-    float alt = tv ? tv->alt : 0.f;
-    alt_scale_for(alt_unit, &sc);
-    if (alt_ok) format_alt_value(tape_text, sizeof tape_text, tv->alt_d100, alt_dec);
-    vertical_tape(&c, 784.f, 838.f, 1, 0, alt_ok, alt, &sc,
-                  alt_ok ? tape_text : "---", lh);
+        int alt_ok = tv && tv->alt_ok;
+        int alt_dec = tv ? tv->alt_dec : 0;
+        int alt_unit = tv ? tv->alt_unit : ALT_UNIT_UNKNOWN;
+        float alt = tv ? tv->alt : 0.f;
+        alt_scale_for(alt_unit, &sc);
+        if (alt_ok) format_alt_value(tape_text, sizeof tape_text, tv->alt_d100, alt_dec);
+        tc.dx = anim ? (int)lrintf(anim->alt_dx) : 0;
+        vertical_tape(&tc, 784.f, 838.f, 1, 0, alt_ok, alt, &sc,
+                      alt_ok ? tape_text : "---", lh);
 
-    int hdg_ok = tv && tv->hdg_ok;
-    float hdg = tv ? tv->hdg : 0.f;
-    if (hdg_ok) {
-        int hdg_show = (int)lrintf(hdg) % 360;
-        if (hdg_show < 0) hdg_show += 360;
-        snprintf(tape_text, sizeof tape_text, "%03d", hdg_show);
+        int hdg_ok = tv && tv->hdg_ok;
+        float hdg = tv ? tv->hdg : 0.f;
+        if (hdg_ok) {
+            int hdg_show = (int)lrintf(hdg) % 360;
+            if (hdg_show < 0) hdg_show += 360;
+            snprintf(tape_text, sizeof tape_text, "%03d", hdg_show);
+        }
+        tc.dx = 0;
+        tc.dy = anim ? (int)lrintf(anim->hdg_dy) : 0;
+        heading_tape(&tc, hdg_ok, hdg, hdg_ok ? tape_text : "---", lh);
     }
-    heading_tape(&c, hdg_ok, hdg, hdg_ok ? tape_text : "---", lh);
 
     /* Battery (voltage) and throttle bars: their percentage label sits on the same level as
      * the lower end of the vertical speed/altitude tapes. */
@@ -2392,13 +2474,18 @@ static int hud_render_current(uint32_t *px, float pitch, float roll, uint64_t pe
     int src = g_worker_source;
     int angle = src == SRC_AIRCRAFT ? __atomic_load_n(&g_angle, __ATOMIC_RELAXED) : 0;
     int gauges = __atomic_load_n(&g_gauges, __ATOMIC_RELAXED);
+    int armed = __atomic_load_n(&g_armed, __ATOMIC_ACQUIRE);
+    uint64_t armed_since = armed > 0 ? __atomic_load_n(&g_armed_since_us, __ATOMIC_RELAXED) : 0;
+    tape_anim anim = tape_anim_for(__atomic_load_n(&g_animation, __ATOMIC_RELAXED),
+                                   armed, armed_since, t_us);
     render(px, pitch, roll, __atomic_load_n(&g_proj, __ATOMIC_RELAXED), angle,
            __atomic_load_n(&g_span, __ATOMIC_RELAXED),
            __atomic_load_n(&g_width, __ATOMIC_RELAXED), __atomic_load_n(&g_opacity, __ATOMIC_RELAXED),
            __atomic_load_n(&g_labels, __ATOMIC_RELAXED),
-           gauges, tv.batt, tv.thr >= 0 ? tv.thr : rc_throttle(), &tv, clear_bits);
-    return (src == SRC_AIRCRAFT ? HUD_ATT : 0) | (tv.speed_ok ? HUD_SPEED : 0) |
-           (tv.alt_ok ? HUD_ALT : 0) | (tv.hdg_ok ? HUD_HDG : 0) |
+           gauges, tv.batt, tv.thr >= 0 ? tv.thr : rc_throttle(), &tv, &anim, clear_bits);
+    int tapes = !anim.hidden;
+    return (src == SRC_AIRCRAFT ? HUD_ATT : 0) | (tapes && tv.speed_ok ? HUD_SPEED : 0) |
+           (tapes && tv.alt_ok ? HUD_ALT : 0) | (tapes && tv.hdg_ok ? HUD_HDG : 0) |
            (gauges && tv.thr >= 0 ? HUD_THR : 0);
 }
 
@@ -2686,6 +2773,8 @@ static void run_session(int src) {
     long long next_try = 0;
     uint64_t last_sample = 0;
     tape_state_init();
+    __atomic_store_n(&g_armed, -1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_armed_since_us, 0, __ATOMIC_RELEASE);
     float raw_pitch = 0.f, raw_roll = 0.f;
     int raw_valid = 0, have = 0, seen_push = 0;
     uint64_t last_debug = 0;
@@ -2896,7 +2985,7 @@ static void run_session(int src) {
                        panel_hz, (unsigned long long)panel_us);
             }
         }
-        if (D && t - last_detect_ms >= 500) {
+        if (D && t - last_detect_ms >= 100) {
             last_detect_ms = t;
             if (!__atomic_exchange_n(&g_det_queued, 1, __ATOMIC_ACQ_REL)) {
                 if (D->ui_post(ui_detect, NULL) < 0) __atomic_store_n(&g_det_queued, 0, __ATOMIC_RELEASE);
@@ -3187,6 +3276,7 @@ typedef struct {
     int (*vt_aspect_get)(void *);
     int (*video_ratio_get)(void *);
     int (*connected_get)(void *);
+    int (*motors_get)(void *);
     int (*hdvt_aspect)(void);
     int (*cam_ratio)(void);
     void *product_ref, *product_vmt;
@@ -3247,6 +3337,11 @@ static void detect_resolve(void) {
     g_det.connected_get = (int (*)(void *))det_sym("DuOSDCommonStatus_OnGetIsUavConnectedProp", ew);
     if (!g_det.connected_get)
         g_det.connected_get = (int (*)(void *))det_sym("DuOSDCommonStatus__OnGetIsUavConnectedProp", ew);
+    g_det.motors_get = (int (*)(void *))det_sym("DuOSDCommonStatus_OnGetIsMotorUpProp", ew);
+    if (!g_det.motors_get)
+        g_det.motors_get = (int (*)(void *))det_sym("DuOSDCommonStatus__OnGetIsMotorUpProp", ew);
+    if (!g_det.motors_get)
+        TG_LOG(H, TG_WARN, "this UI does not tell whether an aircraft is armed");
 
     g_det.hdvt_aspect = (int (*)(void))det_sym("hdvt_get_aspect_ratio", au);
     g_det.cam_ratio = (int (*)(void))det_sym("camctrl_get_video_ratio_wrap", au);
@@ -3257,6 +3352,16 @@ static int det_obj_int(void *(*ao)(void *, void *), void *ref, void *vmt, int (*
     if (!ao || !ref || !vmt || !get) return -1;
     void *o = ao(ref, vmt);
     return o ? get(o) : -1;
+}
+
+/* DJI's own OSD status follows the aircraft's arm state within half a second. An absent link
+ * or an older UI without the motor property is unknown, so the animation keeps the tapes. */
+static int det_arm_state(int connected) {
+    if (connected <= 0 || !g_det.auto_object || !g_det.motors_get ||
+        !g_det.status_ref || !g_det.status_vmt)
+        return -1;
+    void *o = g_det.auto_object(g_det.status_ref, g_det.status_vmt);
+    return o ? (g_det.motors_get(o) ? 1 : 0) : -1;
 }
 
 /* Map the raw aspect values seen in the UI to ASPECT_*. On fw 01.00.1600 the camera's Video
@@ -3295,6 +3400,14 @@ static void ui_detect(void *arg) {
     }
     if (g_det.hdvt_aspect) hdvt = g_det.hdvt_aspect();
     if (g_det.cam_ratio) cr = g_det.cam_ratio();
+    int arm = det_arm_state(conn);
+    int old_arm = __atomic_load_n(&g_armed, __ATOMIC_RELAXED);
+    if (arm != old_arm) {
+        if (arm == 1) __atomic_store_n(&g_armed_since_us, now_us(), __ATOMIC_RELAXED);
+        __atomic_store_n(&g_armed, arm, __ATOMIC_RELEASE);
+        TG_LOG(H, TG_INFO, "aircraft arm state: %s",
+               arm == 1 ? "armed" : arm == 0 ? "disarmed" : "unknown");
+    }
 
     int cam = -1;
     if (prod == 140) cam = CAM_O4;
@@ -3362,6 +3475,7 @@ static void read_config(void) {
     }
     int gauges = H->cfg_get(NULL, "gauges", v, sizeof v) <= 0 || v[0] == '1';
     int labels = H->cfg_get(NULL, "labels", v, sizeof v) <= 0 || v[0] == '1';
+    int animation = H->cfg_get(NULL, "animation", v, sizeof v) <= 0 || v[0] == '1';
     int source = SRC_AIRCRAFT;
     if (H->cfg_get(NULL, "source", v, sizeof v) > 0 && !strcmp(v, "Head")) source = SRC_HEAD;
     int angle = 0;
@@ -3383,6 +3497,7 @@ static void read_config(void) {
     __atomic_store_n(&g_opacity, opacity, __ATOMIC_RELAXED);
     __atomic_store_n(&g_gauges, gauges, __ATOMIC_RELAXED);
     __atomic_store_n(&g_labels, labels, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_animation, animation, __ATOMIC_RELAXED);
     __atomic_store_n(&g_source, source, __ATOMIC_RELAXED);
     __atomic_store_n(&g_angle, angle, __ATOMIC_RELAXED);
     __atomic_store_n(&g_flip_pitch, flip_pitch, __ATOMIC_RELAXED);

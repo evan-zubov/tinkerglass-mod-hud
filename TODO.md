@@ -31,6 +31,11 @@ See [review of v1.16.9](https://github.com/tinkerglass-org/tinkerglass-mods/issu
 - [ ] Compare HUD off, archived v1.16.9 GFX1 results and the new overlay at 1080p60 and 1080p100, each with DVR on and off. Record firmware, TinkerGlass build, HUD tag and commit for each run. Flag missing baseline data.
 - [ ] Measure HUD worker and dji_glasses CPU use, render and copy times including P95/P99, actual HUD cadence and telemetry latency. Check DVR timestamps, dropped and duplicate frames, and HUD motion at the recording's actual frame rate.
 
+## Verify tape animation on Goggles 3
+
+- [ ] With Animation on, confirm the speed, altitude and heading tapes are hidden while disarmed, enter together from the left, top and right edges about 0.5 s after arming while fading to the selected Opacity, and disappear immediately on disarm. Check Platform and Direct, Aircraft and Head modes, and Animation off.
+- [ ] Confirm the arm state follows DJI's motor status on the target firmware and keeps the tapes visible when the aircraft is disconnected or the status property is unavailable.
+
 ## Further hardware validation (P1–P2)
 
 - [ ] Test on Goggles 3 with firmware 01.00.1600 and the target TinkerGlass build. Complete 10 cold starts, 20 HUD on/off cycles and 10 TinkerGlass stop/start cycles. Check startup health and dji_arhome state throughout.

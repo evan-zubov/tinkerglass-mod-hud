@@ -41,6 +41,14 @@ mods avoids colliding with the built-in `pitch_ladder` mod).
   on the next FC repaint. Only hide a field after a visible HUD has submitted its replacement.
   The original throttle stays visible with the gauges disabled. In Head mode the original
   aircraft pitch and roll remain available.
+- With **Animation** on (default), the speed, altitude and heading tapes are hidden while the
+  connected aircraft is disarmed. Half a second after DJI's OSD status reports arming, the three
+  tapes enter together over half a second: speed from the left screen edge, heading from the
+  top, and altitude from the right, while their opacity fades from 0 to the selected **Opacity**.
+  Disarming hides them again immediately. If the arm state is unavailable (aircraft disconnected
+  or an older DJI UI without the motor status property), the tapes stay visible. Turning
+  Animation off shows the tapes at all times. The ladder, flight-path symbol and gauges are not
+  animated.
 - Adds vertical bars below the speed and altitude pointers for battery/voltage (left, from
   pack voltage 2.5–4.2 V) and throttle stick (right) as percentages, with their labels level
   with the lower end of the tapes; they shift from the selected colour to red as the battery
@@ -229,6 +237,7 @@ The current adapter assumes a single producer and tightly packed straight-alpha 
 | `opacity` | int | `100` | Opacity in % (`10…100`). |
 | `gauges` | bool | `true` | Battery and throttle bars. |
 | `labels` | bool | `true` | Degree labels on rungs. |
+| `animation` | bool | `true` | Hide the speed, altitude and heading tapes while disarmed; slide and fade them in half a second after arming. |
 | `flip_pitch` | bool | `false` | Invert pitch direction. |
 | `flip_roll` | bool | `false` | Invert roll direction. |
 
