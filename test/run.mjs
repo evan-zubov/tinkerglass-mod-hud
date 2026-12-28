@@ -20,7 +20,7 @@ function section(begin, end, srcText = src) {
 }
 // Guard the user-visible opt-in and scheduling decisions from review #13.
 const manifest = JSON.parse(readFileSync(join(root, "mod.json"), "utf8"));
-const { rendering, direct_risk, animation } = manifest.config;
+const { rendering, direct_risk, animation, speed_tape, altitude_tape, heading_tape } = manifest.config;
 assert.equal(rendering.default, "Platform");
 assert.equal(direct_risk.default, false);
 assert.deepEqual(direct_risk.when.rendering, ["Direct"]);
@@ -29,6 +29,17 @@ assert.equal(animation.label, "Animation");
 assert.equal(animation.default, true);
 assert.equal(animation.live, true);
 assert.match(src, /cfg_get\(NULL, "animation"/);
+for (const [key, label, option] of [
+    ["speed_tape", "Speed Tape", speed_tape],
+    ["altitude_tape", "Altitude Tape", altitude_tape],
+    ["heading_tape", "Heading Tape", heading_tape],
+]) {
+    assert.equal(option.type, "bool");
+    assert.equal(option.label, label);
+    assert.equal(option.default, true);
+    assert.equal(option.live, true);
+    assert.match(src, new RegExp(`cfg_get\\(NULL, "${key}"`));
+}
 for (const text of [manifest.summary, direct_risk.label, rendering.help]) {
     assert.match(text, /HAL/);
     assert.match(text, /dji_arhome/);

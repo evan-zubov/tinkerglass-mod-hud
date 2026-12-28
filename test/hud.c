@@ -13,6 +13,7 @@
 static uint64_t tick = 1000000;
 static uint64_t now_us(void) { return tick; }
 static int g_enabled = 1, g_hide_sources = 1;
+static int g_speed_tape = 1, g_altitude_tape = 1, g_heading_tape = 1;
 static const void *H;
 static size_t mock_stream_len;
 static const void *mock_stream_addr;
@@ -56,22 +57,42 @@ static void test_osd(void) {
     send_row(2, 2, "50\235");
     t = osd_snapshot();
     assert(t.speed == 50 && t.speed_unit == SPEED_UNIT_MPH && t.hdg == 359);
-    uint8_t buf[] = {3,0,0,0,OSD_THR_LABEL,' ','7','3',OSD_SPEED_LABEL,'4','2',OSD_UNIT_KPH};
+    uint8_t buf[] = {3,0,0,0,OSD_THR_LABEL,' ','7','3'};
     assert(!osd_filter_write(buf, sizeof buf));
-    g_presented = HUD_SPEED;
+    g_presented = HUD_THR;
     assert(!osd_filter_write(buf, sizeof buf)); /* no recent frame */
     g_last_present_us = tick;
     assert(!osd_filter_write(buf, sizeof buf)); /* no visibility confirmation */
     g_visible_us = tick - 150001;
     assert(!osd_filter_write(buf, sizeof buf)); /* UI stopped answering */
     g_visible_us = tick;
-    assert(osd_filter_write(buf, sizeof buf) && buf[4] == OSD_THR_LABEL && buf[8] == ' ');
+    assert(osd_filter_write(buf, sizeof buf) && buf[4] == ' ' && buf[7] == ' ');
     uint8_t hb[] = {3,0,0,0,OSD_HEADING_ARROW_MIN,'3','5','9',
                     OSD_HEADING_BAR_MIN,OSD_HEADING_BAR_MIN + 1};
     g_presented = HUD_HDG;
     g_visible_us = g_last_present_us = tick;
     assert(osd_filter_write(hb, sizeof hb));
     for (int i = 4; i < (int)sizeof hb; i++) assert(hb[i] == ' ');
+    uint8_t tm[] = {3,0,0,0, OSD_SPEED_LABEL,'4','2',OSD_UNIT_KPH,
+                    OSD_ALTITUDE_LABEL,'1','2',OSD_UNIT_M,
+                    OSD_HEADING_ARROW_MIN,'3','5','9'};
+    g_presented = 0; g_visible_us = g_last_present_us = 0;
+    assert(osd_filter_write(tm, sizeof tm));
+    for (int i = 4; i < (int)sizeof tm; i++) assert(tm[i] == ' ');
+    uint8_t tm2[] = {3,0,0,0, OSD_SPEED_LABEL,'4','2',OSD_UNIT_KPH,
+                     OSD_ALTITUDE_LABEL,'1','2',OSD_UNIT_M,
+                     OSD_HEADING_ARROW_MIN,'3','5','9'};
+    g_heading_tape = 0;
+    assert(osd_filter_write(tm2, sizeof tm2));
+    for (int i = 4; i < 12; i++) assert(tm2[i] == ' ');
+    assert(tm2[12] == OSD_HEADING_ARROW_MIN && tm2[13] == '3' && tm2[14] == '5' && tm2[15] == '9');
+    g_heading_tape = 1;
+    uint8_t tm3[] = {3,0,0,0, OSD_SPEED_LABEL,'4','2',OSD_UNIT_KPH};
+    g_enabled = 0;
+    assert(!osd_filter_write(tm3, sizeof tm3));
+    assert(tm3[4] == OSD_SPEED_LABEL && tm3[5] == '4');
+    g_enabled = 1;
+    g_presented = 0; g_visible_us = g_last_present_us = tick;
     tick += STALE_US + 1;
     send_row(2, 2, "51");
     assert(!(osd_snapshot().fields & HUD_ATT));
@@ -124,13 +145,13 @@ static void test_osd_bounds(void) {
 }
 
 static void test_hud_fields(void) {
-    assert(hud_fields(1, 1, 1, 1, 1, 1, 0) ==
+    assert(hud_fields(1, HUD_SPEED | HUD_ALT | HUD_HDG, 1, 1, 0) ==
            (HUD_ATT | HUD_SPEED | HUD_ALT | HUD_HDG | HUD_THR));
-    assert(hud_fields(0, 1, 0, 1, 0, 1, 0) == (HUD_SPEED | HUD_HDG));
-    assert(hud_fields(1, 0, 0, 0, 1, 0, 0) == HUD_ATT);
-    assert(hud_fields(0, 0, 0, 0, 1, 0, HUD_SPEED | HUD_HDG | HUD_THR) ==
-           (HUD_SPEED | HUD_HDG | HUD_THR));
-    assert(hud_fields(0, 0, 0, 0, 0, 0, HUD_THR) == 0);
+    assert(hud_fields(0, HUD_SPEED | HUD_HDG, 0, 0, 0) == (HUD_SPEED | HUD_HDG));
+    assert(hud_fields(1, 0, 1, 0, 0) == HUD_ATT);
+    assert(hud_fields(0, HUD_ALT, 1, 0, HUD_SPEED | HUD_HDG | HUD_THR) ==
+           (HUD_ALT | HUD_THR));
+    assert(hud_fields(0, 0, 0, 0, HUD_THR) == 0);
 }
 
 static void test_tape_animation(void) {

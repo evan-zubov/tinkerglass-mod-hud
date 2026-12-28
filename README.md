@@ -37,21 +37,24 @@ mods avoids colliding with the built-in `pitch_ladder` mod).
   Sources** on, the mod blanks the forwarded copies of pitch, roll, throttle, heading (both
   numeric and compass bar), altitude and speed before DJI draws them, while still parsing
   the original values for the HUD. Battery voltage and the rest of the FC OSD stay visible
-  and tinted. The filter runs live; turning the setting off restores the original elements
-  on the next FC repaint. Only hide a field after a visible HUD has submitted its replacement;
-  fields once read stay claimed while the HUD runs, including across Betaflight's arming screen
-  and while Animation keeps the HUD tapes offscreen or moving. The original throttle stays
-  visible with the gauges disabled. In Head mode the original
-  aircraft pitch and roll remain available.
-- With **Animation** on (default), the speed, altitude and heading tapes are hidden while the
-  connected aircraft is disarmed. Half a second after DJI's OSD status reports arming, the three
-  tapes enter together over half a second: speed from the left screen edge, heading from the
-  top, and altitude from the right, while their opacity fades from 0 to the selected **Opacity**.
+  and tinted. **Speed Tape**, **Altitude Tape** and **Heading Tape** choose which tapes the HUD
+  owns; a selected tape's FC OSD element is masked whenever the HUD and **Hide OSD Sources** are
+  on, even while Animation keeps the tape offscreen, the overlay reopens after Betaflight's
+  arming screen, or the HUD card is temporarily hidden. A disselected tape is not drawn and its
+  FC OSD element remains available. The filter runs live; turning Hide OSD Sources off restores
+  the original elements on the next FC repaint. For the other replaced fields, pitch/roll and
+  throttle are hidden only after a visible HUD has submitted its replacement; once read they
+  stay claimed while the HUD runs. The original throttle stays visible with the gauges
+  disabled. In Head mode the original aircraft pitch and roll remain available.
+- With **Animation** on (default), the selected tapes are hidden while the connected aircraft is
+  disarmed. Half a second after DJI's OSD status reports arming, the selected tapes enter
+  together over half a second: speed from the left screen edge, heading from the top, and
+  altitude from the right, while their opacity fades from 0 to the selected **Opacity**.
   Disarming plays the same half-second motion in reverse: the tapes slide back out to those
   edges and fade to transparent, then stay hidden. If the arm state is unavailable (aircraft
   disconnected or an older DJI UI without the motor status property), the tapes stay visible.
-  Turning Animation off shows the tapes at all times. The ladder, flight-path symbol and gauges
-  are not animated.
+  Turning Animation off shows the selected tapes at all times. The ladder, flight-path symbol
+  and gauges are not animated.
 - Adds vertical bars below the speed and altitude pointers for battery/voltage (left, from
   pack voltage 2.5–4.2 V) and throttle stick (right) as percentages, with their labels level
   with the lower end of the tapes; they shift from the selected colour to red as the battery
@@ -169,11 +172,12 @@ frames requires instrumentation in TinkerGlass.
   another mod owns the overlay, the HUD retries without removing the owner's file.
   Platform releases the card on stale attitude. Direct hides its plane and keeps the
   transparent gate until the worker stops. Disabling HUD requests release in either mode.
-- Hide OSD Sources filters outgoing DisplayPort writes only for fields the HUD owns. Fields
-  once parsed remain suppressed while the HUD runs, including across the arming screen and
-  while Animation hides the tapes or moves them in or out. A hidden card or a visibility
-  confirmation older than 150 ms stops suppression.
-  Previously blanked fields return when the flight controller sends them again.
+- Hide OSD Sources filters outgoing DisplayPort writes only for fields the HUD owns. A tape
+  selected in the settings keeps its FC element masked for as long as the mod is on,
+  independent of the overlay card state, Animation or the arming screen. Attitude and throttle
+  suppression still require a visible HUD; a hidden card or a visibility confirmation older
+  than 150 ms stops their suppression. Previously blanked fields return when the flight
+  controller sends them again.
 - The preload hooks DisplayPortProcess and the DJI font functions EwLoadResource,
   DuDisplayPortView_onConfigChanged and DuDisplayPortView__Done. It does not interpose
   libc functions, so the build keeps FORTIFY enabled.
@@ -242,7 +246,10 @@ The current adapter assumes a single producer and tightly packed straight-alpha 
 | `opacity` | int | `100` | Opacity in % (`10…100`). |
 | `gauges` | bool | `true` | Battery and throttle bars. |
 | `labels` | bool | `true` | Degree labels on rungs. |
-| `animation` | bool | `true` | Hide the speed, altitude and heading tapes while disarmed; slide and fade them in half a second after arming. |
+| `animation` | bool | `true` | Hide the selected tapes while disarmed; slide and fade them in half a second after arming and out on disarm. |
+| `speed_tape` | bool | `true` | Show the airspeed tape; when on with Hide OSD Sources, always mask the FC speed element. |
+| `altitude_tape` | bool | `true` | Show the altitude tape; when on with Hide OSD Sources, always mask the FC altitude element. |
+| `heading_tape` | bool | `true` | Show the heading tape; when on with Hide OSD Sources, always mask the FC heading and compass-bar elements. |
 | `flip_pitch` | bool | `false` | Invert pitch direction. |
 | `flip_roll` | bool | `false` | Invert roll direction. |
 

@@ -74,6 +74,7 @@ static int g_enabled = 1, g_span = 30, g_width = 50, g_opacity = 100, g_gauges =
 static int g_flip_pitch = 0, g_flip_roll = 0, g_angle = 0;
 static int g_hide_sources = 1;          /* hide duplicated FC OSD sources from DJI's draw */
 static int g_animation = 1;             /* hide the tapes while disarmed, animate in after arming */
+static int g_speed_tape = 1, g_altitude_tape = 1, g_heading_tape = 1;
 
 /* OSD tape readouts, written by the OSD interposer (under g_osd_mu) and read by the renderer. */
 enum { SPEED_UNIT_KMH = 0, SPEED_UNIT_MPH, SPEED_UNIT_MS, SPEED_UNIT_FTS, SPEED_UNIT_UNKNOWN };
@@ -160,16 +161,14 @@ static tape_anim tape_anim_for(int animation, int armed, uint64_t state_since_us
     return tape_anim_from_p(tape_visibility(armed, state_since_us, start_p, t_us));
 }
 
-/* Fields the HUD replaces in the FC's OSD. Once read, they stay claimed while the HUD runs,
- * across temporary gaps such as Betaflight's arming screen and while Animation keeps the
- * tapes hidden or moving, so the source elements cannot flash through. */
-static int hud_fields(int attitude, int speed_ok, int alt_ok, int hdg_ok,
-                      int gauges, int thr_ok, int seen) {
-    return (attitude ? HUD_ATT : 0) |
-           ((speed_ok || (seen & HUD_SPEED)) ? HUD_SPEED : 0) |
-           ((alt_ok || (seen & HUD_ALT)) ? HUD_ALT : 0) |
-           ((hdg_ok || (seen & HUD_HDG)) ? HUD_HDG : 0) |
-           ((gauges && (thr_ok || (seen & HUD_THR))) ? HUD_THR : 0);
+/* Fields the HUD claims in the FC's OSD. A selected tape owns its FC element for as long as
+ * the HUD runs, even while Animation keeps the tape hidden or moving. Throttle stays claimed
+ * once read while the gauges are on. */
+static int hud_fields(int attitude, int tapes, int gauges, int thr_ok, int seen) {
+    int fields = (attitude ? HUD_ATT : 0) |
+                 (tapes & (HUD_SPEED | HUD_ALT | HUD_HDG));
+    if (gauges && (thr_ok || (seen & HUD_THR))) fields |= HUD_THR;
+    return fields;
 }
 
 /* Smoothed tape values at one render instant, filled from the shared filter state. */
@@ -1214,7 +1213,7 @@ static void heading_tape(canvas *c, int valid, float hdg, const char *value, flo
  * inner end pointing at the horizon, small numbers just outside the outer ends, and the fixed
  * waterline symbol (a circle on a line, with a tick above it) in the middle. */
 static void render(uint32_t *px, float pitch, float roll, int proj_idx, int angle, int span, int width, int opacity, int labels,
-                   int gauges, int batt, int thr, const tape_view *tv, const tape_anim *anim,
+                   int gauges, int batt, int thr, const tape_view *tv, int tapes, const tape_anim *anim,
                    uint64_t *clear_bits) {
     canvas c = { px, CARD_W, CARD_H, 0, 0, 1.f };
     /* Keep the reusable picture transparent without rewriting all 4 MB every frame: clear only
@@ -1342,36 +1341,41 @@ static void render(uint32_t *px, float pitch, float roll, int proj_idx, int angl
         tape_scale sc;
         canvas tc = c;
         if (anim) tc.fade = anim->fade;
-        int spd_ok = tv && tv->speed_ok;
-        int spd_unit = tv ? tv->speed_unit : SPEED_UNIT_UNKNOWN;
-        float spd = tv ? tv->speed : 0.f;
-        speed_scale_for(spd_unit, &sc);
-        if (spd_ok) snprintf(tape_text, sizeof tape_text, "%d", (int)lrintf(spd));
-        tc.dx = anim ? (int)lrintf(anim->speed_dx) : 0;
-        tc.dy = 0;
-        vertical_tape(&tc, 162.f, 120.f, -1, 0, spd_ok, spd, &sc,
-                      spd_ok ? tape_text : "---", lh);
-
-        int alt_ok = tv && tv->alt_ok;
-        int alt_dec = tv ? tv->alt_dec : 0;
-        int alt_unit = tv ? tv->alt_unit : ALT_UNIT_UNKNOWN;
-        float alt = tv ? tv->alt : 0.f;
-        alt_scale_for(alt_unit, &sc);
-        if (alt_ok) format_alt_value(tape_text, sizeof tape_text, tv->alt_d100, alt_dec);
-        tc.dx = anim ? (int)lrintf(anim->alt_dx) : 0;
-        vertical_tape(&tc, 784.f, 838.f, 1, 0, alt_ok, alt, &sc,
-                      alt_ok ? tape_text : "---", lh);
-
-        int hdg_ok = tv && tv->hdg_ok;
-        float hdg = tv ? tv->hdg : 0.f;
-        if (hdg_ok) {
-            int hdg_show = (int)lrintf(hdg) % 360;
-            if (hdg_show < 0) hdg_show += 360;
-            snprintf(tape_text, sizeof tape_text, "%03d", hdg_show);
+        if (tapes & HUD_SPEED) {
+            int spd_ok = tv && tv->speed_ok;
+            int spd_unit = tv ? tv->speed_unit : SPEED_UNIT_UNKNOWN;
+            float spd = tv ? tv->speed : 0.f;
+            speed_scale_for(spd_unit, &sc);
+            if (spd_ok) snprintf(tape_text, sizeof tape_text, "%d", (int)lrintf(spd));
+            tc.dx = anim ? (int)lrintf(anim->speed_dx) : 0;
+            tc.dy = 0;
+            vertical_tape(&tc, 162.f, 120.f, -1, 0, spd_ok, spd, &sc,
+                          spd_ok ? tape_text : "---", lh);
         }
-        tc.dx = 0;
-        tc.dy = anim ? (int)lrintf(anim->hdg_dy) : 0;
-        heading_tape(&tc, hdg_ok, hdg, hdg_ok ? tape_text : "---", lh);
+        if (tapes & HUD_ALT) {
+            int alt_ok = tv && tv->alt_ok;
+            int alt_dec = tv ? tv->alt_dec : 0;
+            int alt_unit = tv ? tv->alt_unit : ALT_UNIT_UNKNOWN;
+            float alt = tv ? tv->alt : 0.f;
+            alt_scale_for(alt_unit, &sc);
+            if (alt_ok) format_alt_value(tape_text, sizeof tape_text, tv->alt_d100, alt_dec);
+            tc.dx = anim ? (int)lrintf(anim->alt_dx) : 0;
+            tc.dy = 0;
+            vertical_tape(&tc, 784.f, 838.f, 1, 0, alt_ok, alt, &sc,
+                          alt_ok ? tape_text : "---", lh);
+        }
+        if (tapes & HUD_HDG) {
+            int hdg_ok = tv && tv->hdg_ok;
+            float hdg = tv ? tv->hdg : 0.f;
+            if (hdg_ok) {
+                int hdg_show = (int)lrintf(hdg) % 360;
+                if (hdg_show < 0) hdg_show += 360;
+                snprintf(tape_text, sizeof tape_text, "%03d", hdg_show);
+            }
+            tc.dx = 0;
+            tc.dy = anim ? (int)lrintf(anim->hdg_dy) : 0;
+            heading_tape(&tc, hdg_ok, hdg, hdg_ok ? tape_text : "---", lh);
+        }
     }
 
     /* Battery (voltage) and throttle bars: their percentage label sits on the same level as
@@ -1894,19 +1898,33 @@ static void osd_blank(uint8_t *d, uint32_t a, uint32_t b) {
     for (; a < b; a++) d[a] = ' ';
 }
 
+/* A tape selected in the HUD settings owns its FC OSD element for as long as the mod is on:
+ * the source element never shows through, not even while the HUD card is momentarily absent
+ * (for example during Betaflight's arming screen) or Animation has the tape offscreen. */
+static int configured_tape_mask(void) {
+    if (!__atomic_load_n(&g_enabled, __ATOMIC_RELAXED)) return 0;
+    int mask = 0;
+    if (__atomic_load_n(&g_speed_tape, __ATOMIC_RELAXED)) mask |= HUD_SPEED;
+    if (__atomic_load_n(&g_altitude_tape, __ATOMIC_RELAXED)) mask |= HUD_ALT;
+    if (__atomic_load_n(&g_heading_tape, __ATOMIC_RELAXED)) mask |= HUD_HDG;
+    return mask;
+}
+
 /* Blank the source OSD elements we replace with the HUD (pitch, roll, throttle, heading,
  * altitude, speed) in a write-string payload. Battery voltage and all other elements stay. */
 static int osd_filter_write(uint8_t *d, uint32_t len) {
     int shown = __atomic_load_n(&g_presented, __ATOMIC_ACQUIRE);
     uint64_t visible = __atomic_load_n(&g_visible_us, __ATOMIC_ACQUIRE);
     uint64_t now = now_us();
-    if (!shown || !visible || now - visible > 150000u ||
-        now - __atomic_load_n(&g_last_present_us, __ATOMIC_ACQUIRE) > STALE_US)
-        return 0;
+    int mask = configured_tape_mask();
+    if (shown && visible && now - visible <= 150000u &&
+        now - __atomic_load_n(&g_last_present_us, __ATOMIC_ACQUIRE) <= STALE_US)
+        mask |= shown;
+    if (!mask) return 0;
     int changed = 0;
     for (uint32_t i = 4; i < len; ) {
         uint8_t c = d[i];
-        if ((shown & HUD_ATT) && (c == OSD_PITCH_LABEL || c == OSD_ROLL_LABEL)) {
+        if ((mask & HUD_ATT) && (c == OSD_PITCH_LABEL || c == OSD_ROLL_LABEL)) {
             uint32_t end = i + 1;
             int digits = 0;
             while (end < len) {
@@ -1916,7 +1934,7 @@ static int osd_filter_write(uint8_t *d, uint32_t len) {
                 else break;
             }
             if (digits) { osd_blank(d, i, end); changed = 1; i = end; continue; }
-        } else if ((shown & HUD_THR) && c == OSD_THR_LABEL) {
+        } else if ((mask & HUD_THR) && c == OSD_THR_LABEL) {
             uint32_t end = i + 1;
             int digits = 0;
             while (end < len && end <= i + 3 && (osd_digit(d[end]) || d[end] == ' ')) {
@@ -1924,7 +1942,7 @@ static int osd_filter_write(uint8_t *d, uint32_t len) {
                 end++;
             }
             if (digits) { osd_blank(d, i, end); changed = 1; i = end; continue; }
-        } else if ((shown & HUD_SPEED) && c == OSD_SPEED_LABEL) {
+        } else if ((mask & HUD_SPEED) && c == OSD_SPEED_LABEL) {
             uint32_t end = i + 1;
             while (end < len && (d[end] == ' ' || d[end] == '+' || d[end] == '-' ||
                                  osd_digit(d[end]) || d[end] == '.')) end++;
@@ -1933,7 +1951,7 @@ static int osd_filter_write(uint8_t *d, uint32_t len) {
             changed = 1;
             i = end;
             continue;
-        } else if ((shown & HUD_ALT) && c == OSD_ALTITUDE_LABEL) {
+        } else if ((mask & HUD_ALT) && c == OSD_ALTITUDE_LABEL) {
             uint32_t end = i + 1;
             while (end < len && d[end] == ' ') end++;
             if (end < len && (d[end] == '-' || d[end] == '+')) end++;
@@ -1943,14 +1961,14 @@ static int osd_filter_write(uint8_t *d, uint32_t len) {
             changed = 1;
             i = end;
             continue;
-        } else if ((shown & HUD_HDG) && c >= OSD_HEADING_ARROW_MIN && c <= OSD_HEADING_ARROW_MAX) {
+        } else if ((mask & HUD_HDG) && c >= OSD_HEADING_ARROW_MIN && c <= OSD_HEADING_ARROW_MAX) {
             if (i + 3 < len && osd_digit(d[i + 1]) && osd_digit(d[i + 2]) && osd_digit(d[i + 3])) {
                 osd_blank(d, i, i + 4);
                 changed = 1;
                 i += 4;
                 continue;
             }
-        } else if ((shown & HUD_HDG) && c >= OSD_HEADING_BAR_MIN && c <= OSD_HEADING_BAR_MAX) {
+        } else if ((mask & HUD_HDG) && c >= OSD_HEADING_BAR_MIN && c <= OSD_HEADING_BAR_MAX) {
             uint32_t end = i + 1;
             while (end < len && d[end] >= OSD_HEADING_BAR_MIN && d[end] <= OSD_HEADING_BAR_MAX) end++;
             osd_blank(d, i, end);
@@ -2516,6 +2534,10 @@ static int hud_render_current(uint32_t *px, float pitch, float roll, uint64_t pe
     int src = g_worker_source;
     int angle = src == SRC_AIRCRAFT ? __atomic_load_n(&g_angle, __ATOMIC_RELAXED) : 0;
     int gauges = __atomic_load_n(&g_gauges, __ATOMIC_RELAXED);
+    int tapes = 0;
+    if (__atomic_load_n(&g_speed_tape, __ATOMIC_RELAXED)) tapes |= HUD_SPEED;
+    if (__atomic_load_n(&g_altitude_tape, __ATOMIC_RELAXED)) tapes |= HUD_ALT;
+    if (__atomic_load_n(&g_heading_tape, __ATOMIC_RELAXED)) tapes |= HUD_HDG;
     int armed;
     uint64_t arm_since;
     int arm_from_pm;
@@ -2536,9 +2558,9 @@ static int hud_render_current(uint32_t *px, float pitch, float roll, uint64_t pe
            __atomic_load_n(&g_span, __ATOMIC_RELAXED),
            __atomic_load_n(&g_width, __ATOMIC_RELAXED), __atomic_load_n(&g_opacity, __ATOMIC_RELAXED),
            __atomic_load_n(&g_labels, __ATOMIC_RELAXED),
-           gauges, tv.batt, tv.thr >= 0 ? tv.thr : rc_throttle(), &tv, &anim, clear_bits);
-    return hud_fields(src == SRC_AIRCRAFT, tv.speed_ok, tv.alt_ok, tv.hdg_ok,
-                      gauges, tv.thr >= 0, __atomic_load_n(&g_seen_fields, __ATOMIC_RELAXED));
+           gauges, tv.batt, tv.thr >= 0 ? tv.thr : rc_throttle(), &tv, tapes, &anim, clear_bits);
+    return hud_fields(src == SRC_AIRCRAFT, tapes, gauges, tv.thr >= 0,
+                      __atomic_load_n(&g_seen_fields, __ATOMIC_RELAXED));
 }
 
 static void ui_vis_poll(void *arg) {
@@ -3543,6 +3565,9 @@ static void read_config(void) {
     int gauges = H->cfg_get(NULL, "gauges", v, sizeof v) <= 0 || v[0] == '1';
     int labels = H->cfg_get(NULL, "labels", v, sizeof v) <= 0 || v[0] == '1';
     int animation = H->cfg_get(NULL, "animation", v, sizeof v) <= 0 || v[0] == '1';
+    int speed_tape = H->cfg_get(NULL, "speed_tape", v, sizeof v) <= 0 || v[0] == '1';
+    int altitude_tape = H->cfg_get(NULL, "altitude_tape", v, sizeof v) <= 0 || v[0] == '1';
+    int heading_tape = H->cfg_get(NULL, "heading_tape", v, sizeof v) <= 0 || v[0] == '1';
     int source = SRC_AIRCRAFT;
     if (H->cfg_get(NULL, "source", v, sizeof v) > 0 && !strcmp(v, "Head")) source = SRC_HEAD;
     int angle = 0;
@@ -3565,6 +3590,9 @@ static void read_config(void) {
     __atomic_store_n(&g_gauges, gauges, __ATOMIC_RELAXED);
     __atomic_store_n(&g_labels, labels, __ATOMIC_RELAXED);
     __atomic_store_n(&g_animation, animation, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_speed_tape, speed_tape, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_altitude_tape, altitude_tape, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_heading_tape, heading_tape, __ATOMIC_RELAXED);
     __atomic_store_n(&g_source, source, __ATOMIC_RELAXED);
     __atomic_store_n(&g_angle, angle, __ATOMIC_RELAXED);
     __atomic_store_n(&g_flip_pitch, flip_pitch, __ATOMIC_RELAXED);

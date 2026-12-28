@@ -44,6 +44,7 @@ static void region_stats(const uint32_t *p, int *head, int *side, long long *hea
 int main(void) {
     for (int i=1;i<256;i++) g_recip_a[i]=(1u<<24)/i;
     g_tint=TINT_GREEN;
+    const int all_tapes=HUD_SPEED|HUD_ALT|HUD_HDG;
     const tape_anim full_anim={.hidden=0,.fade=1.f};
     for (int opacity=100;opacity>=50;opacity-=50) {
         long long changed=0, overlap=0, bytes[3]={0},visible=0;
@@ -52,7 +53,7 @@ int main(void) {
             float u=n*.17f;
             tape_view tv={.speed_ok=1,.speed=20+u,.alt_ok=1,.alt=12+u,.alt_d100=1200,.hdg_ok=1,.hdg=139+u};
             for (layer=0;layer<3;layer++) {
-                render(px[layer],5*sinf(u),20*cosf(u),PROJ_O4_169,0,30,50,opacity,1,1,72,48,&tv,&full_anim,bits[layer]);
+                render(px[layer],5*sinf(u),20*cosf(u),PROJ_O4_169,0,30,50,opacity,1,1,72,48,&tv,all_tapes,&full_anim,bits[layer]);
                 for (int y=0;y<CARD_H;y++) {
                     uint64_t *old=&prev[layer][(n+3)%3][y];
                     if(n>=0)bytes[layer]+=64*__builtin_popcountll(*old|bits[layer][y]);
@@ -128,19 +129,22 @@ int main(void) {
         const tape_anim half={.hidden=0,.fade=0.5f};
         int head,side,lit; long long hsum,fsum,halfsum;
         memset(rpx,0,sizeof rpx); memset(rbits,0,sizeof rbits);
-        render(rpx,0,0,PROJ_O4_169,0,10,50,100,1,1,72,48,&tv,&hidden,rbits);
+        render(rpx,0,0,PROJ_O4_169,0,10,50,100,1,1,72,48,&tv,all_tapes,&hidden,rbits);
         region_stats(rpx,&head,&side,&hsum);
         lit=0; for(int i=0;i<CARD_H*CARD_W;i++)if(rpx[i]>>24)++lit;
         if(head||side||!lit)return 10;
-        render(rpx,0,0,PROJ_O4_169,0,10,50,100,1,1,72,48,&tv,&off,rbits);
+        render(rpx,0,0,PROJ_O4_169,0,10,50,100,1,1,72,48,&tv,all_tapes,&off,rbits);
         region_stats(rpx,&head,&side,&hsum);
         if(head||side)return 11;
-        render(rpx,0,0,PROJ_O4_169,0,10,50,100,1,1,72,48,&tv,&full_anim,rbits);
+        render(rpx,0,0,PROJ_O4_169,0,10,50,100,1,1,72,48,&tv,all_tapes,&full_anim,rbits);
         region_stats(rpx,&head,&side,&fsum);
         if(!head||!side||!fsum)return 12;
-        render(rpx,0,0,PROJ_O4_169,0,10,50,100,1,1,72,48,&tv,&half,rbits);
+        render(rpx,0,0,PROJ_O4_169,0,10,50,100,1,1,72,48,&tv,all_tapes,&half,rbits);
         region_stats(rpx,&head,&side,&halfsum);
         if(!head||!side||halfsum<=0||halfsum>=fsum*3/4||halfsum<=fsum/4)return 13;
+        render(rpx,0,0,PROJ_O4_169,0,10,50,100,1,1,72,48,&tv,HUD_SPEED|HUD_ALT,&full_anim,rbits);
+        region_stats(rpx,&head,&side,&fsum);
+        if(head||!side)return 14;
     }
 }
 `
