@@ -39,8 +39,9 @@ mods avoids colliding with the built-in `pitch_ladder` mod).
   the original values for the HUD. Battery voltage and the rest of the FC OSD stay visible
   and tinted. The filter runs live; turning the setting off restores the original elements
   on the next FC repaint. Only hide a field after a visible HUD has submitted its replacement;
-  speed, altitude and heading stay hidden from the FC OSD while Animation keeps the HUD tapes
-  offscreen or moving. The original throttle stays visible with the gauges disabled. In Head mode the original
+  fields once read stay claimed while the HUD runs, including across Betaflight's arming screen
+  and while Animation keeps the HUD tapes offscreen or moving. The original throttle stays
+  visible with the gauges disabled. In Head mode the original
   aircraft pitch and roll remain available.
 - With **Animation** on (default), the speed, altitude and heading tapes are hidden while the
   connected aircraft is disarmed. Half a second after DJI's OSD status reports arming, the three
@@ -168,9 +169,10 @@ frames requires instrumentation in TinkerGlass.
   another mod owns the overlay, the HUD retries without removing the owner's file.
   Platform releases the card on stale attitude. Direct hides its plane and keeps the
   transparent gate until the worker stops. Disabling HUD requests release in either mode.
-- Hide OSD Sources filters outgoing DisplayPort writes only for fields the HUD owns. Speed,
-  altitude and heading remain suppressed while Animation hides the tapes or moves them in or
-  out. A hidden card or a visibility confirmation older than 150 ms stops suppression.
+- Hide OSD Sources filters outgoing DisplayPort writes only for fields the HUD owns. Fields
+  once parsed remain suppressed while the HUD runs, including across the arming screen and
+  while Animation hides the tapes or moves them in or out. A hidden card or a visibility
+  confirmation older than 150 ms stops suppression.
   Previously blanked fields return when the flight controller sends them again.
 - The preload hooks DisplayPortProcess and the DJI font functions EwLoadResource,
   DuDisplayPortView_onConfigChanged and DuDisplayPortView__Done. It does not interpose

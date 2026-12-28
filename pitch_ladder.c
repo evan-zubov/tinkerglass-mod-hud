@@ -160,12 +160,16 @@ static tape_anim tape_anim_for(int animation, int armed, uint64_t state_since_us
     return tape_anim_from_p(tape_visibility(armed, state_since_us, start_p, t_us));
 }
 
-/* Fields the HUD replaces in the FC's OSD. Tape fields stay claimed while Animation keeps the
- * tapes hidden or moving, so the original heading/speed/altitude elements cannot show through. */
-static int hud_fields(int attitude, int speed_ok, int alt_ok, int hdg_ok, int gauges, int thr_ok) {
-    return (attitude ? HUD_ATT : 0) | (speed_ok ? HUD_SPEED : 0) |
-           (alt_ok ? HUD_ALT : 0) | (hdg_ok ? HUD_HDG : 0) |
-           (gauges && thr_ok ? HUD_THR : 0);
+/* Fields the HUD replaces in the FC's OSD. Once read, they stay claimed while the HUD runs,
+ * across temporary gaps such as Betaflight's arming screen and while Animation keeps the
+ * tapes hidden or moving, so the source elements cannot flash through. */
+static int hud_fields(int attitude, int speed_ok, int alt_ok, int hdg_ok,
+                      int gauges, int thr_ok, int seen) {
+    return (attitude ? HUD_ATT : 0) |
+           ((speed_ok || (seen & HUD_SPEED)) ? HUD_SPEED : 0) |
+           ((alt_ok || (seen & HUD_ALT)) ? HUD_ALT : 0) |
+           ((hdg_ok || (seen & HUD_HDG)) ? HUD_HDG : 0) |
+           ((gauges && (thr_ok || (seen & HUD_THR))) ? HUD_THR : 0);
 }
 
 /* Smoothed tape values at one render instant, filled from the shared filter state. */
@@ -2396,6 +2400,7 @@ static alt_track g_at;
 
 static uint64_t g_panel_us = 16667u;
 static telemetry g_view;
+static int g_seen_fields;                /* HUD-owned fields once read from telemetry */
 static void tape_state_init(void) {
     pthread_mutex_lock(&g_ai_mu);
     memset(&g_view, 0, sizeof g_view);
@@ -2404,6 +2409,7 @@ static void tape_state_init(void) {
     memset(g_tt, 0, sizeof g_tt);
     alt_reset(&g_at);
     g_tt[TAPE_HDG].wrap = 360.f;
+    __atomic_store_n(&g_seen_fields, 0, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&g_ai_mu);
 }
 
@@ -2426,6 +2432,8 @@ static void update_tapes(telemetry t, uint64_t now) {
         if ((added & HUD_HDG) || t.hdg != g_view.hdg) scalar_push(&g_tt[TAPE_HDG], t.hdg, now);
     }
     g_view = t;
+    int seen = t.fields & (HUD_SPEED | HUD_ALT | HUD_HDG | HUD_THR);
+    if (seen) __atomic_fetch_or(&g_seen_fields, seen, __ATOMIC_RELAXED);
     pthread_mutex_unlock(&g_ai_mu);
 }
 
@@ -2530,7 +2538,7 @@ static int hud_render_current(uint32_t *px, float pitch, float roll, uint64_t pe
            __atomic_load_n(&g_labels, __ATOMIC_RELAXED),
            gauges, tv.batt, tv.thr >= 0 ? tv.thr : rc_throttle(), &tv, &anim, clear_bits);
     return hud_fields(src == SRC_AIRCRAFT, tv.speed_ok, tv.alt_ok, tv.hdg_ok,
-                      gauges, tv.thr >= 0);
+                      gauges, tv.thr >= 0, __atomic_load_n(&g_seen_fields, __ATOMIC_RELAXED));
 }
 
 static void ui_vis_poll(void *arg) {

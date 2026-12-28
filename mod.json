@@ -5,7 +5,7 @@
   "sdk": "^1.1.0",
   "id": "evan_zubov_hud",
   "name": "HUD",
-  "version": "1.16.20",
+  "version": "1.16.21",
   "summary": "Flight HUD for Goggles 3. Optional Direct changes DJI HAL and may stop dji_arhome until reboot.",
   "description": "Adds a horizon, pitch ladder, flight-path marker and scrolling telemetry scales to the FPV view. Aircraft mode reads pitch and roll from the flight controller's OSD. Enable both readouts in your OSD layout. Head mode uses the goggles' IMU instead. Battery and throttle bars, tape animation, OSD colour and duplicate readout hiding are optional. Platform uses the shared core.display overlay. Optional Direct uses GFX1, changes HAL initialization and can stop dji_arhome until reboot. It may be less stable. CPU Priority defaults to HUD. Select DVR to favour recording under load.",
   "authors": [

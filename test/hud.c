@@ -124,10 +124,13 @@ static void test_osd_bounds(void) {
 }
 
 static void test_hud_fields(void) {
-    assert(hud_fields(1, 1, 1, 1, 1, 1) ==
+    assert(hud_fields(1, 1, 1, 1, 1, 1, 0) ==
            (HUD_ATT | HUD_SPEED | HUD_ALT | HUD_HDG | HUD_THR));
-    assert(hud_fields(0, 1, 0, 1, 0, 1) == (HUD_SPEED | HUD_HDG));
-    assert(hud_fields(1, 0, 0, 0, 1, 0) == HUD_ATT);
+    assert(hud_fields(0, 1, 0, 1, 0, 1, 0) == (HUD_SPEED | HUD_HDG));
+    assert(hud_fields(1, 0, 0, 0, 1, 0, 0) == HUD_ATT);
+    assert(hud_fields(0, 0, 0, 0, 1, 0, HUD_SPEED | HUD_HDG | HUD_THR) ==
+           (HUD_SPEED | HUD_HDG | HUD_THR));
+    assert(hud_fields(0, 0, 0, 0, 0, 0, HUD_THR) == 0);
 }
 
 static void test_tape_animation(void) {
