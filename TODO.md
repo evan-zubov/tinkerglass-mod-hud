@@ -8,10 +8,10 @@ See [review of v1.16.9](https://github.com/tinkerglass-org/tinkerglass-mods/issu
 
 ## 1.16.13 — Verify core.display on Goggles 3
 
-- [ ] Verify on-device startup with HUD enabled and disabled, including migration from a previous direct-plane build with a stale gfx1.owned marker. Reboot and check both eyepieces, DJI service state and the stock UI.
+- [ ] Verify startup with HUD disabled. Check both eyepieces and the stock UI after migration on hardware.
 - [ ] Test overlay contention, menu hide/restore, IMU disconnect, stale attitude, rapid source changes and disabling HUD. Confirm the original FC OSD returns and other overlay owners remain unaffected.
-- [ ] Measure initialization and release latency against 50 ms and 100 ms targets, including unresponsive core.hub and idle UI cases. Check actual SCHED_OTHER and nice values after switching HUD (0) ↔ DVR (+2).
-- [ ] Compare UI, render and publication rates, sample age, dirty area and CPU against recordings before deciding whether to merge core-display or discuss a platform API extension.
+- [ ] Measure release latency against 100 ms and verify the 50 ms initialization target with unresponsive core.hub and idle UI. Check actual SCHED_OTHER and nice values after switching HUD (0) ↔ DVR (+2).
+- [ ] Measure overlay consumption and UI presentation against the recorded ladder cadence. Compare with a matched direct-plane run before deciding on a platform API extension.
 
 ## 1.16.14 — Measure and optimize overlay rendering (P1)
 
