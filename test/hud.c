@@ -66,6 +66,12 @@ static void test_osd(void) {
     assert(!osd_filter_write(buf, sizeof buf)); /* UI stopped answering */
     g_visible_us = tick;
     assert(osd_filter_write(buf, sizeof buf) && buf[4] == OSD_THR_LABEL && buf[8] == ' ');
+    uint8_t hb[] = {3,0,0,0,OSD_HEADING_ARROW_MIN,'3','5','9',
+                    OSD_HEADING_BAR_MIN,OSD_HEADING_BAR_MIN + 1};
+    g_presented = HUD_HDG;
+    g_visible_us = g_last_present_us = tick;
+    assert(osd_filter_write(hb, sizeof hb));
+    for (int i = 4; i < (int)sizeof hb; i++) assert(hb[i] == ' ');
     tick += STALE_US + 1;
     send_row(2, 2, "51");
     assert(!(osd_snapshot().fields & HUD_ATT));
@@ -115,6 +121,13 @@ static void test_osd_bounds(void) {
     assert(!osd_filter_event(e, storage, sizeof storage));
     free(e);
     g_presented = 0;
+}
+
+static void test_hud_fields(void) {
+    assert(hud_fields(1, 1, 1, 1, 1, 1) ==
+           (HUD_ATT | HUD_SPEED | HUD_ALT | HUD_HDG | HUD_THR));
+    assert(hud_fields(0, 1, 0, 1, 0, 1) == (HUD_SPEED | HUD_HDG));
+    assert(hud_fields(1, 0, 0, 0, 1, 0) == HUD_ATT);
 }
 
 static void test_tape_animation(void) {
@@ -276,6 +289,7 @@ int main(void) {
     test_codec();
     test_tint();
     test_overlay_lifecycle();
+    test_hud_fields();
     test_tape_animation();
     test_osd();
     test_osd_bounds();

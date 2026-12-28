@@ -160,6 +160,14 @@ static tape_anim tape_anim_for(int animation, int armed, uint64_t state_since_us
     return tape_anim_from_p(tape_visibility(armed, state_since_us, start_p, t_us));
 }
 
+/* Fields the HUD replaces in the FC's OSD. Tape fields stay claimed while Animation keeps the
+ * tapes hidden or moving, so the original heading/speed/altitude elements cannot show through. */
+static int hud_fields(int attitude, int speed_ok, int alt_ok, int hdg_ok, int gauges, int thr_ok) {
+    return (attitude ? HUD_ATT : 0) | (speed_ok ? HUD_SPEED : 0) |
+           (alt_ok ? HUD_ALT : 0) | (hdg_ok ? HUD_HDG : 0) |
+           (gauges && thr_ok ? HUD_THR : 0);
+}
+
 /* Smoothed tape values at one render instant, filled from the shared filter state. */
 typedef struct {
     int speed_ok, speed_unit;
@@ -2521,10 +2529,8 @@ static int hud_render_current(uint32_t *px, float pitch, float roll, uint64_t pe
            __atomic_load_n(&g_width, __ATOMIC_RELAXED), __atomic_load_n(&g_opacity, __ATOMIC_RELAXED),
            __atomic_load_n(&g_labels, __ATOMIC_RELAXED),
            gauges, tv.batt, tv.thr >= 0 ? tv.thr : rc_throttle(), &tv, &anim, clear_bits);
-    int tapes = !anim.hidden;
-    return (src == SRC_AIRCRAFT ? HUD_ATT : 0) | (tapes && tv.speed_ok ? HUD_SPEED : 0) |
-           (tapes && tv.alt_ok ? HUD_ALT : 0) | (tapes && tv.hdg_ok ? HUD_HDG : 0) |
-           (gauges && tv.thr >= 0 ? HUD_THR : 0);
+    return hud_fields(src == SRC_AIRCRAFT, tv.speed_ok, tv.alt_ok, tv.hdg_ok,
+                      gauges, tv.thr >= 0);
 }
 
 static void ui_vis_poll(void *arg) {

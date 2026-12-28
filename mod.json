@@ -5,7 +5,7 @@
   "sdk": "^1.1.0",
   "id": "evan_zubov_hud",
   "name": "HUD",
-  "version": "1.16.19",
+  "version": "1.16.20",
   "summary": "Flight HUD for Goggles 3. Optional Direct changes DJI HAL and may stop dji_arhome until reboot.",
   "description": "Adds a horizon, pitch ladder, flight-path marker and scrolling telemetry scales to the FPV view. Aircraft mode reads pitch and roll from the flight controller's OSD. Enable both readouts in your OSD layout. Head mode uses the goggles' IMU instead. Battery and throttle bars, tape animation, OSD colour and duplicate readout hiding are optional. Platform uses the shared core.display overlay. Optional Direct uses GFX1, changes HAL initialization and can stop dji_arhome until reboot. It may be less stable. CPU Priority defaults to HUD. Select DVR to favour recording under load.",
   "authors": [
@@ -168,7 +168,7 @@
       "default": true,
       "live": true,
       "when": { "enabled": [true] },
-      "help": "Hide the speed, altitude and heading tapes while the connected aircraft is disarmed. Half a second after arming they slide in together from the left, top and right screen edges while fading from transparent to the selected opacity. Disarming plays the same motion in reverse over half a second. Off shows the tapes at all times."
+      "help": "Hide the speed, altitude and heading tapes while the connected aircraft is disarmed. Half a second after arming they slide in together from the left, top and right screen edges while fading from transparent to the selected opacity. Disarming plays the same motion in reverse over half a second. With Hide OSD Sources on, the replaced flight-controller elements stay hidden while the tapes are offscreen or moving. Off shows the tapes at all times."
     },
     "flip_pitch": {
       "type": "bool",
