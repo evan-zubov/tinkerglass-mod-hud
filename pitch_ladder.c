@@ -161,6 +161,18 @@ static tape_anim tape_anim_for(int animation, int armed, uint64_t state_since_us
     return tape_anim_from_p(tape_visibility(armed, state_since_us, start_p, t_us));
 }
 
+/* Visibility at the start of a new arm state. A recovered/initial armed aircraft was already
+ * showing its tapes in the unknown state, so it stays visible instead of disappearing for the
+ * arming delay; only an observed disarmed-to-armed transition starts from hidden. */
+static float arm_transition_start(int old_arm, int new_arm, float old_p) {
+    if (new_arm == 0 && old_arm == 1) return old_p;
+    if (new_arm == 1) {
+        if (old_arm < 0) return 1.f;
+        if (old_arm == 0 && old_p > 0.f) return old_p;
+    }
+    return 0.f;
+}
+
 /* Fields the HUD claims in the FC's OSD. A selected tape owns its FC element for as long as
  * the HUD runs, even while Animation keeps the tape hidden or moving. Throttle stays claimed
  * once read while the gauges are on. */
@@ -219,9 +231,10 @@ static volatile int g_det_cam = -1, g_det_aspect = -1;
 static volatile int g_det_queued;
 static void ui_detect(void *arg);
 static int g_worker_source = SRC_AIRCRAFT;
-static volatile int g_armed = -1;       /* aircraft status: -1 unknown, 0 disarmed, 1 armed */
+static int g_armed = -1;                /* aircraft status: -1 unknown, 0 disarmed, 1 armed */
 static uint64_t g_arm_since_us;         /* when the current arm state was first observed */
 static int g_arm_from_pm;               /* tape visibility in millionths at that transition */
+static pthread_mutex_t g_arm_mu = PTHREAD_MUTEX_INITIALIZER;
 
 /* Serialize config requests and the worker handoff between sessions. */
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1894,10 +1907,6 @@ static int osd_speed_unit_sym(uint8_t c) {
 
 static int osd_alt_unit_sym(uint8_t c) { return c == OSD_UNIT_M || c == OSD_UNIT_FT; }
 
-static void osd_blank(uint8_t *d, uint32_t a, uint32_t b) {
-    for (; a < b; a++) d[a] = ' ';
-}
-
 /* A tape selected in the HUD settings owns its FC OSD element for as long as the mod is on:
  * the source element never shows through, not even while the HUD card is momentarily absent
  * (for example during Betaflight's arming screen) or Animation has the tape offscreen. */
@@ -1910,8 +1919,72 @@ static int configured_tape_mask(void) {
     return mask;
 }
 
+/* Mark the cells of a reconstructed row that belong to masked FC OSD elements. */
+static void osd_mark_cells(uint8_t *hidden, int a, int b) {
+    if (a < 0) a = 0;
+    if (b > OSD_COLS) b = OSD_COLS;
+    for (; a < b; a++) hidden[a] = 1;
+}
+
+static void osd_hidden_row(const uint8_t *row, int mask, uint8_t *hidden) {
+    memset(hidden, 0, OSD_COLS);
+    for (int col = 0; col < OSD_COLS; ) {
+        uint8_t c = row[col];
+        if ((mask & HUD_ATT) && (c == OSD_PITCH_LABEL || c == OSD_ROLL_LABEL)) {
+            int end = col + 1, digits = 0;
+            while (end < OSD_COLS) {
+                uint8_t v = row[end];
+                if (osd_digit(v)) { digits++; end++; }
+                else if (v == ' ' || v == '+' || v == '-' || v == '.') end++;
+                else break;
+            }
+            if (digits) { osd_mark_cells(hidden, col, end); col = end; continue; }
+        } else if ((mask & HUD_THR) && c == OSD_THR_LABEL) {
+            int end = col + 1, digits = 0;
+            while (end < OSD_COLS && end <= col + 3 && (osd_digit(row[end]) || row[end] == ' ')) {
+                if (osd_digit(row[end])) digits++;
+                end++;
+            }
+            if (digits) { osd_mark_cells(hidden, col, end); col = end; continue; }
+        } else if ((mask & HUD_SPEED) && c == OSD_SPEED_LABEL) {
+            int end = col + 1;
+            while (end < OSD_COLS && (row[end] == ' ' || row[end] == '+' || row[end] == '-' ||
+                                      osd_digit(row[end]) || row[end] == '.')) end++;
+            if (end < OSD_COLS && osd_speed_unit_sym(row[end])) end++;
+            osd_mark_cells(hidden, col, end);
+            col = end;
+            continue;
+        } else if ((mask & HUD_ALT) && c == OSD_ALTITUDE_LABEL) {
+            int end = col + 1;
+            while (end < OSD_COLS && row[end] == ' ') end++;
+            if (end < OSD_COLS && (row[end] == '-' || row[end] == '+')) end++;
+            while (end < OSD_COLS && (osd_digit(row[end]) || row[end] == '.')) end++;
+            if (end < OSD_COLS && osd_alt_unit_sym(row[end])) end++;
+            osd_mark_cells(hidden, col, end);
+            col = end;
+            continue;
+        } else if ((mask & HUD_HDG) && c >= OSD_HEADING_ARROW_MIN && c <= OSD_HEADING_ARROW_MAX) {
+            if (col + 3 < OSD_COLS && osd_digit(row[col + 1]) && osd_digit(row[col + 2]) &&
+                osd_digit(row[col + 3])) {
+                osd_mark_cells(hidden, col, col + 4);
+                col += 4;
+                continue;
+            }
+        } else if ((mask & HUD_HDG) && c >= OSD_HEADING_BAR_MIN && c <= OSD_HEADING_BAR_MAX) {
+            int end = col + 1;
+            while (end < OSD_COLS && row[end] >= OSD_HEADING_BAR_MIN && row[end] <= OSD_HEADING_BAR_MAX) end++;
+            osd_mark_cells(hidden, col, end);
+            col = end;
+            continue;
+        }
+        col++;
+    }
+}
+
 /* Blank the source OSD elements we replace with the HUD (pitch, roll, throttle, heading,
- * altitude, speed) in a write-string payload. Battery voltage and all other elements stay. */
+ * altitude, speed) in a write-string payload. A partial numeric update carries no label of its
+ * own, so determine the hidden cells from the reconstructed row and blank any overlapping part
+ * of this payload. Battery voltage and all other elements stay. */
 static int osd_filter_write(uint8_t *d, uint32_t len) {
     int shown = __atomic_load_n(&g_presented, __ATOMIC_ACQUIRE);
     uint64_t visible = __atomic_load_n(&g_visible_us, __ATOMIC_ACQUIRE);
@@ -1919,64 +1992,23 @@ static int osd_filter_write(uint8_t *d, uint32_t len) {
     int mask = configured_tape_mask();
     if (shown && visible && now - visible <= 150000u &&
         now - __atomic_load_n(&g_last_present_us, __ATOMIC_ACQUIRE) <= STALE_US)
-        mask |= shown;
-    if (!mask) return 0;
+        mask |= shown & ~(HUD_SPEED | HUD_ALT | HUD_HDG);
+    if (!mask || len <= 4 || d[1] >= OSD_ROWS || d[2] >= OSD_COLS) return 0;
+    int row = d[1], col = d[2];
+    size_t n = len - 4;
+    if (n > (size_t)(OSD_COLS - col)) n = (size_t)(OSD_COLS - col);
+    uint8_t raw[OSD_COLS], hidden[OSD_COLS];
+    pthread_mutex_lock(&g_osd_mu);
+    memcpy(raw, g_osd[row], OSD_COLS);
+    pthread_mutex_unlock(&g_osd_mu);
+    for (size_t j = 0; j < n; j++) raw[col + (int)j] = d[4 + j];
+    osd_hidden_row(raw, mask, hidden);
     int changed = 0;
-    for (uint32_t i = 4; i < len; ) {
-        uint8_t c = d[i];
-        if ((mask & HUD_ATT) && (c == OSD_PITCH_LABEL || c == OSD_ROLL_LABEL)) {
-            uint32_t end = i + 1;
-            int digits = 0;
-            while (end < len) {
-                uint8_t v = d[end];
-                if (osd_digit(v)) { digits++; end++; }
-                else if (v == ' ' || v == '+' || v == '-' || v == '.') end++;
-                else break;
-            }
-            if (digits) { osd_blank(d, i, end); changed = 1; i = end; continue; }
-        } else if ((mask & HUD_THR) && c == OSD_THR_LABEL) {
-            uint32_t end = i + 1;
-            int digits = 0;
-            while (end < len && end <= i + 3 && (osd_digit(d[end]) || d[end] == ' ')) {
-                if (osd_digit(d[end])) digits++;
-                end++;
-            }
-            if (digits) { osd_blank(d, i, end); changed = 1; i = end; continue; }
-        } else if ((mask & HUD_SPEED) && c == OSD_SPEED_LABEL) {
-            uint32_t end = i + 1;
-            while (end < len && (d[end] == ' ' || d[end] == '+' || d[end] == '-' ||
-                                 osd_digit(d[end]) || d[end] == '.')) end++;
-            if (end < len && osd_speed_unit_sym(d[end])) end++;
-            osd_blank(d, i, end);
+    for (size_t j = 0; j < n; j++) {
+        if (hidden[col + (int)j] && d[4 + j] != ' ') {
+            d[4 + j] = ' ';
             changed = 1;
-            i = end;
-            continue;
-        } else if ((mask & HUD_ALT) && c == OSD_ALTITUDE_LABEL) {
-            uint32_t end = i + 1;
-            while (end < len && d[end] == ' ') end++;
-            if (end < len && (d[end] == '-' || d[end] == '+')) end++;
-            while (end < len && (osd_digit(d[end]) || d[end] == '.')) end++;
-            if (end < len && osd_alt_unit_sym(d[end])) end++;
-            osd_blank(d, i, end);
-            changed = 1;
-            i = end;
-            continue;
-        } else if ((mask & HUD_HDG) && c >= OSD_HEADING_ARROW_MIN && c <= OSD_HEADING_ARROW_MAX) {
-            if (i + 3 < len && osd_digit(d[i + 1]) && osd_digit(d[i + 2]) && osd_digit(d[i + 3])) {
-                osd_blank(d, i, i + 4);
-                changed = 1;
-                i += 4;
-                continue;
-            }
-        } else if ((mask & HUD_HDG) && c >= OSD_HEADING_BAR_MIN && c <= OSD_HEADING_BAR_MAX) {
-            uint32_t end = i + 1;
-            while (end < len && d[end] >= OSD_HEADING_BAR_MIN && d[end] <= OSD_HEADING_BAR_MAX) end++;
-            osd_blank(d, i, end);
-            changed = 1;
-            i = end;
-            continue;
         }
-        i++;
     }
     return changed;
 }
@@ -2538,20 +2570,11 @@ static int hud_render_current(uint32_t *px, float pitch, float roll, uint64_t pe
     if (__atomic_load_n(&g_speed_tape, __ATOMIC_RELAXED)) tapes |= HUD_SPEED;
     if (__atomic_load_n(&g_altitude_tape, __ATOMIC_RELAXED)) tapes |= HUD_ALT;
     if (__atomic_load_n(&g_heading_tape, __ATOMIC_RELAXED)) tapes |= HUD_HDG;
-    int armed;
-    uint64_t arm_since;
-    int arm_from_pm;
-    for (;;) {
-        armed = __atomic_load_n(&g_armed, __ATOMIC_ACQUIRE);
-        if (armed < 0) {
-            arm_since = 0;
-            arm_from_pm = 0;
-            break;
-        }
-        arm_since = __atomic_load_n(&g_arm_since_us, __ATOMIC_RELAXED);
-        arm_from_pm = __atomic_load_n(&g_arm_from_pm, __ATOMIC_RELAXED);
-        if (__atomic_load_n(&g_armed, __ATOMIC_ACQUIRE) == armed) break;
-    }
+    pthread_mutex_lock(&g_arm_mu);
+    int armed = g_armed;
+    uint64_t arm_since = armed >= 0 ? g_arm_since_us : 0;
+    int arm_from_pm = armed >= 0 ? g_arm_from_pm : 0;
+    pthread_mutex_unlock(&g_arm_mu);
     tape_anim anim = tape_anim_for(__atomic_load_n(&g_animation, __ATOMIC_RELAXED),
                                    armed, arm_since, (float)arm_from_pm / 1000000.f, t_us);
     render(px, pitch, roll, __atomic_load_n(&g_proj, __ATOMIC_RELAXED), angle,
@@ -2847,9 +2870,11 @@ static void run_session(int src) {
     long long next_try = 0;
     uint64_t last_sample = 0;
     tape_state_init();
-    __atomic_store_n(&g_arm_from_pm, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_arm_since_us, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_armed, -1, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&g_arm_mu);
+    g_armed = -1;
+    g_arm_since_us = 0;
+    g_arm_from_pm = 0;
+    pthread_mutex_unlock(&g_arm_mu);
     float raw_pitch = 0.f, raw_roll = 0.f;
     int raw_valid = 0, have = 0, seen_push = 0;
     uint64_t last_debug = 0;
@@ -3214,8 +3239,9 @@ typedef struct {
     int color;
 } tinted_atlas;
 
-static tinted_atlas *g_tat;             /* current generation; old ones stay alive for the engine */
+static tinted_atlas *g_tat;             /* current colour's generation (cached per colour) */
 static int g_tat_color = -1;            /* colour g_tat serves, -1 when none is current */
+static tinted_atlas *g_tat_cache[TINT_COUNT];
 static const void *g_tint_stock[TINT_ATLASES];
 static int g_tint_stock_ready;
 static void *g_tint_view;               /* the live DisplayPort view, NULL once destroyed */
@@ -3230,12 +3256,19 @@ static void tint_stock_resolve(void) {
     }
 }
 
-/* A fresh generation gives Embedded Wizard a new XBmpRes pointer, so its resource cache
- * misses and the frames are decoded again with the new tint instead of reusing the old
- * surfaces. Previous generations stay allocated because the UI may still draw them. */
+/* Each tinted colour gets one immutable generation with its own XBmpRes pointer, so Embedded
+ * Wizard decodes the new tint instead of reusing surfaces from another colour, and switching
+ * back to a colour reuses its valid generation instead of allocating without bound. */
 static int tint_new_generation(int color) {
+    if (color < 0 || color >= TINT_COUNT) return 0;
+    if (g_tat_cache[color]) {
+        g_tat = g_tat_cache[color];
+        g_tat_color = color;
+        return 1;
+    }
     tinted_atlas *fresh = calloc(TINT_ATLASES, sizeof *fresh);
     if (!fresh) return 0;
+    g_tat_cache[color] = fresh;
     g_tat = fresh;
     g_tat_color = color;
     return 1;
@@ -3343,10 +3376,8 @@ __attribute__((visibility("default"))) void DuDisplayPortView__Done(void *view) 
 
 static void tint_reload_view_ui(void *arg) {
     (void)arg;
-    /* UI thread: invalidate the current generation before asking the view to reload, so the
-     * next EwLoadResource hands it a new XBmpRes rather than the cached old-colour surfaces. */
-    g_tat = NULL;
-    g_tat_color = -1;
+    /* UI thread: ask the view to reload. Its EwLoadResource call now sees the new g_tint and
+     * selects that colour's cached generation (new XBmpRes pointer on first use). */
     void *view = __atomic_load_n(&g_tint_view, __ATOMIC_ACQUIRE);
     void (*real)(void *) = (void (*)(void *))dlsym(RTLD_NEXT, "DuDisplayPortView_onConfigChanged");
     if (view && real) real(view);
@@ -3494,27 +3525,28 @@ static void ui_detect(void *arg) {
     if (g_det.hdvt_aspect) hdvt = g_det.hdvt_aspect();
     if (g_det.cam_ratio) cr = g_det.cam_ratio();
     int arm = det_arm_state(conn);
-    int old_arm = __atomic_load_n(&g_armed, __ATOMIC_RELAXED);
+    int changed_arm = 0;
+    pthread_mutex_lock(&g_arm_mu);
+    int old_arm = g_armed;
     if (arm != old_arm) {
         const uint64_t now = now_us();
         float old_p = 0.f;
-        if (old_arm >= 0) {
-            const uint64_t old_since = __atomic_load_n(&g_arm_since_us, __ATOMIC_RELAXED);
-            const int old_pm = __atomic_load_n(&g_arm_from_pm, __ATOMIC_RELAXED);
-            old_p = tape_visibility(old_arm, old_since, (float)old_pm / 1000000.f, now);
-        }
-        float start = 0.f;
-        if (arm == 0 && old_arm == 1) start = old_p;
-        else if (arm == 1 && old_arm == 0 && old_p > 0.f) start = old_p;
+        if (old_arm >= 0)
+            old_p = tape_visibility(old_arm, g_arm_since_us,
+                                    (float)g_arm_from_pm / 1000000.f, now);
+        float start = arm_transition_start(old_arm, arm, old_p);
         int start_pm = (int)lrintf(start * 1000000.f);
         if (start_pm < 0) start_pm = 0;
         if (start_pm > 1000000) start_pm = 1000000;
-        __atomic_store_n(&g_arm_since_us, now, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_arm_from_pm, start_pm, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_armed, arm, __ATOMIC_RELEASE);
+        g_arm_from_pm = start_pm;
+        g_arm_since_us = now;
+        g_armed = arm;
+        changed_arm = 1;
+    }
+    pthread_mutex_unlock(&g_arm_mu);
+    if (changed_arm)
         TG_LOG(H, TG_INFO, "aircraft arm state: %s",
                arm == 1 ? "armed" : arm == 0 ? "disarmed" : "unknown");
-    }
 
     int cam = -1;
     if (prod == 140) cam = CAM_O4;

@@ -131,13 +131,13 @@ static void test_osd_bounds(void) {
     g_visible_us = g_last_present_us = tick;
     e->data[0] = OSD_CMD_WRITE;
     e->len = OSD_FWD_MAX;
-    e->data[e->len - 2] = OSD_SPEED_LABEL;
-    e->data[e->len - 1] = '7';
+    e->data[4] = OSD_SPEED_LABEL;
+    e->data[5] = '7';
     assert(!osd_filter_event(e, storage, size - 1));
     assert(storage[0] == 0xa5);
     duss_ev *filtered = osd_filter_event(e, storage, size);
-    assert(filtered && filtered->data[e->len - 1] == ' ');
-    assert(e->data[e->len - 1] == '7' && storage[size] == 0xa5);
+    assert(filtered && filtered->data[4] == ' ' && filtered->data[5] == ' ');
+    assert(e->data[4] == OSD_SPEED_LABEL && e->data[5] == '7' && storage[size] == 0xa5);
     e->len++;
     assert(!osd_filter_event(e, storage, sizeof storage));
     free(e);
@@ -154,9 +154,53 @@ static void test_hud_fields(void) {
     assert(hud_fields(0, 0, 0, 0, HUD_THR) == 0);
 }
 
+static void test_osd_partial(void) {
+    g_enabled = 1;
+    g_speed_tape = g_altitude_tape = g_heading_tape = 1;
+    g_presented = 0;
+    g_visible_us = g_last_present_us = 0;
+    send_row(18, 0, "\160 42\236");
+    uint8_t sp[] = {3,18,2,0,'5','0',OSD_UNIT_MPH};
+    assert(osd_filter_write(sp, sizeof sp));
+    for (int i = 4; i < (int)sizeof sp; i++) assert(sp[i] == ' ');
+
+    send_row(19, 0, "\177-1.5\014");
+    uint8_t alt[] = {3,19,1,0,'2','0','.','5'};
+    assert(osd_filter_write(alt, sizeof alt));
+    for (int i = 4; i < (int)sizeof alt; i++) assert(alt[i] == ' ');
+
+    send_row(20, 0, "\140359");
+    uint8_t hdg[] = {3,20,1,0,'0','8','5'};
+    assert(osd_filter_write(hdg, sizeof hdg));
+    for (int i = 4; i < (int)sizeof hdg; i++) assert(hdg[i] == ' ');
+
+    send_row(21, 0, "\030\031\032\033");
+    uint8_t bar[] = {3,21,1,0,OSD_HEADING_BAR_MIN,OSD_HEADING_BAR_MIN + 1};
+    assert(osd_filter_write(bar, sizeof bar));
+    for (int i = 4; i < (int)sizeof bar; i++) assert(bar[i] == ' ');
+
+    /* A freshly disabled tape must not stay masked from the last presented frame. */
+    g_presented = HUD_SPEED | HUD_ATT;
+    g_visible_us = g_last_present_us = tick;
+    g_speed_tape = 0;
+    uint8_t off[] = {3,18,2,0,'5','0',OSD_UNIT_MPH};
+    assert(!osd_filter_write(off, sizeof off));
+    assert(off[4] == '5' && off[5] == '0' && off[6] == OSD_UNIT_MPH);
+    g_speed_tape = 1;
+    g_presented = 0;
+    g_visible_us = g_last_present_us = 0;
+}
+
 static void test_tape_animation(void) {
     const uint64_t armed = 10000000u;
-    tape_anim a = tape_anim_for(0, 0, armed, 1.f, armed + 2000000u);
+    assert(arm_transition_start(-1, 1, 0.f) == 1.f);
+    assert(arm_transition_start(0, 1, 0.f) == 0.f);
+    assert(arm_transition_start(0, 1, 0.4f) == 0.4f);
+    assert(arm_transition_start(1, 0, 1.f) == 1.f);
+    assert(arm_transition_start(-1, 0, 0.f) == 0.f);
+    tape_anim a = tape_anim_for(1, 1, armed, 1.f, armed);
+    assert(!a.hidden && a.fade == 1.f && a.speed_dx == 0.f && a.alt_dx == 0.f && a.hdg_dy == 0.f);
+    a = tape_anim_for(0, 0, armed, 1.f, armed + 2000000u);
     assert(!a.hidden && a.fade == 1.f && a.speed_dx == 0.f && a.alt_dx == 0.f && a.hdg_dy == 0.f);
     a = tape_anim_for(1, -1, 0, 0.f, armed);
     assert(!a.hidden && a.fade == 1.f && a.speed_dx == 0.f && a.alt_dx == 0.f && a.hdg_dy == 0.f);
@@ -237,6 +281,18 @@ static void test_overlay(void) {
     free(h); free(sdk); free(px);
 }
 
+static void clear_tint_generations(void) {
+    for (int c = 0; c < TINT_COUNT; c++) {
+        tinted_atlas *gen = g_tat_cache[c];
+        if (!gen) continue;
+        for (int i = 0; i < TINT_ATLASES; i++) free(gen[i].stream);
+        free(gen);
+        g_tat_cache[c] = NULL;
+    }
+    g_tat = NULL;
+    g_tat_color = -1;
+}
+
 static void test_tint(void) {
     enum { FW = 16, FH = 16 };
     const size_t bytes = (size_t)FW * FH * 4;
@@ -278,9 +334,7 @@ static void test_tint(void) {
     g_tint_stock[0] = &variant;
 
     for (int k = 0; k < 7; k++) {
-        free(g_tat);
-        g_tat = NULL;
-        g_tat_color = -1;
+        clear_tint_generations();
         frame.pixel1 = 0;
         bmp.pixel1 = stream;
         mock_stream_addr = stream;
@@ -304,23 +358,28 @@ static void test_tint(void) {
         assert(g_tat && (ok ? g_tat[0].stream != NULL : g_tat[0].stream == NULL));
         free(offset_stream);
     }
-    /* Same colour reuses the generation; a new colour gets a fresh one and XBmpRes pointer. */
+    /* Same colour reuses the generation; a new colour gets one cached generation and
+     * switching back reuses the first one (bounded memory, stable old resource pointers). */
     frame.pixel1 = 0;
     bmp.pixel1 = stream;
     mock_stream_addr = stream;
     mock_stream_len = slen;
-    tinted_atlas *green_generation = g_tat;
-    const void *green_variant = &g_tat[0].variant;
+    tinted_atlas *green_generation = g_tat_cache[TINT_GREEN];
+    const void *green_variant = &g_tat_cache[TINT_GREEN][0].variant;
     assert(tint_build_atlas(0, TINT_GREEN));
-    assert(&g_tat[0].variant == green_variant);
+    assert(g_tat == green_generation && &g_tat[0].variant == green_variant);
     assert(tint_build_atlas(0, TINT_ORANGE));
-    assert(g_tat != green_generation && &g_tat[0].variant != green_variant);
+    tinted_atlas *orange_generation = g_tat_cache[TINT_ORANGE];
+    assert(orange_generation && orange_generation != green_generation);
+    assert(&g_tat[0].variant != green_variant);
     assert(g_tat[0].stream && g_tat[0].color == TINT_ORANGE);
-    free(green_generation);
-    free(g_tat[0].stream);
-    free(g_tat);
-    g_tat = NULL;
-    g_tat_color = -1;
+    for (int k = 0; k < 10; k++) {
+        assert(tint_build_atlas(0, TINT_GREEN));
+        assert(g_tat == green_generation);
+        assert(tint_build_atlas(0, TINT_ORANGE));
+        assert(g_tat == orange_generation);
+    }
+    clear_tint_generations();
     free(back);
     free(stream);
 }
@@ -333,6 +392,7 @@ int main(void) {
     test_tape_animation();
     test_osd();
     test_osd_bounds();
+    test_osd_partial();
     test_overlay();
     for (int sign = -1; sign <= 1; sign += 2) {
         alt_track a = {0};
