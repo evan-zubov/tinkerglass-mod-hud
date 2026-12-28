@@ -10,7 +10,9 @@ const sanitize = process.env.HUD_SANITIZE === "1"
     ? ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"] : [];
 const root = fileURLToPath(new URL("..", import.meta.url));
 const src = readFileSync(join(root, "pitch_ladder.c"), "utf8").replaceAll("\r\n", "\n");
-function section(begin, end) {
+const provider = readFileSync(join(root, "gfx1_surface.h"), "utf8").replaceAll("\r\n", "\n");
+function section(begin, end, srcText = src) {
+    const src = srcText;
     const i = src.indexOf(begin), j = src.indexOf(end, i);
     if (i < 0 || j < 0) throw Error("Missing section " + begin);
     return src.slice(i, j);
@@ -38,6 +40,24 @@ try {
         section("static void ui_vis_poll(", "static int g_priority_hud"),
         section("static void *worker(", "/* ---- OSD colour:")
     ].join("\n"));
+    writeFileSync(join(dir, "surface.inc"), [
+        section("static int g_direct_requested;", '#include "gfx1_surface.h"'),
+        section("typedef struct { const char *name; void *attach", '__attribute__((visibility("default")))\nint duss_hal_device_open', provider),
+        section("typedef struct __attribute__((packed))", "static volatile int g_arhome_owned", provider),
+        section("static int direct_alloc(", "/* dji_arhome's live", provider),
+        section("static int direct_set_enabled(", "static int hud_irq_read(", provider),
+        section("struct hud_surface {", "static hud_surface *local_acquire", provider),
+        section("static int local_present(", "static void local_release(", provider),
+        section("static int direct_pop(", "static int direct_load(", provider),
+        section("static unsigned hud_divisor(", "/* Only this binding"),
+        section("typedef struct {\n    const hud_surface_api *display;", "/* ---- the worker: attitude")
+    ].join("\n"));
+    const surfaceExe = join(dir, "surface.exe");
+    execFileSync(process.env.CC || "gcc", [...sanitize, "-O2", "-std=gnu11", "-pthread", "-I", dir,
+        "-I", root, join(root, "test", "surface.c"), "-o", surfaceExe], { stdio: "inherit" });
+    for (let failure = 0; failure <= 6; failure++)
+        execFileSync(surfaceExe, [String(failure)], { stdio: "inherit" });
+    console.log("PASS: rendering opt-in, HAL bounds, GFX1 buffer failures, sparse copy, VSync and surface lifecycle");
     const exe = join(dir, "test.exe");
     execFileSync(process.env.CC || "gcc", [...sanitize, "-O2", "-std=gnu11", "-pthread", "-I", dir,
         "-I", join(root, "gen"), "-I", resolve(process.argv[2] || "../tinkerglass", "device/sdk"),

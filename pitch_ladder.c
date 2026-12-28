@@ -148,7 +148,7 @@ static uint64_t g_stop_us;
 
 enum {
     LADDER_OFF, LADDER_NO_HUB, LADDER_WAITING, LADDER_BUSY,
-    LADDER_ACTIVE_AIRCRAFT, LADDER_ACTIVE_HEAD, LADDER_NO_DISPLAY, LADDER_NO_CARD
+    LADDER_ACTIVE_AIRCRAFT, LADDER_ACTIVE_HEAD, LADDER_NO_DISPLAY, LADDER_NO_CARD, LADDER_DIRECT, LADDER_FALLBACK
 };
 static const struct {
     const char *tone, *value, *detail;
@@ -159,6 +159,8 @@ static const struct {
     [LADDER_BUSY] = { "amber", "Head busy", "DJI is using the head tracker" },
     [LADDER_ACTIVE_AIRCRAFT] = { "green", "On", "Aircraft attitude" },
     [LADDER_ACTIVE_HEAD] = { "green", "On", "Head-referenced horizon" },
+    [LADDER_FALLBACK] = { "amber", "Platform", "Direct unavailable. Using core.display." },
+    [LADDER_DIRECT] = { "amber", "Direct", "Experimental GFX1. May be less stable." },
     [LADDER_NO_CARD] = { "amber", "No overlay", "Overlay busy or unavailable" },
     [LADDER_NO_DISPLAY] = { "amber", "No overlay", "core.display is not loaded" },
 };
@@ -2266,25 +2268,32 @@ static float alt_at(const alt_track *a, uint64_t t_us) {
 }
 
 
-/* ---- Filter state owned exclusively by the HUD worker ---- */
+/* ---- Filter state shared with the optional surface renderer ---- */
+static int g_vis_queued;
+/* Shared attitude state: worker pushes samples, panel thread samples the filter at vsync. */
+static pthread_mutex_t g_ai_mu = PTHREAD_MUTEX_INITIALIZER;
 static attitude_interp g_ai;
 static attitude_smooth g_as;
 enum { TAPE_SPEED = 0, TAPE_ALT = 1, TAPE_HDG = 2, TAPE_COUNT = 3 };
 static scalar_track g_tt[TAPE_COUNT];
 static alt_track g_at;
-static int g_vis_queued;
+
+static uint64_t g_panel_us = 16667u;
 static telemetry g_view;
 static void tape_state_init(void) {
+    pthread_mutex_lock(&g_ai_mu);
     memset(&g_view, 0, sizeof g_view);
     memset(&g_ai, 0, sizeof g_ai);
     memset(&g_as, 0, sizeof g_as);
     memset(g_tt, 0, sizeof g_tt);
     alt_reset(&g_at);
     g_tt[TAPE_HDG].wrap = 360.f;
+    pthread_mutex_unlock(&g_ai_mu);
 }
 
 /* Publish units and validity with the corresponding filter state. */
 static void update_tapes(telemetry t, uint64_t now) {
+    pthread_mutex_lock(&g_ai_mu);
     int added = t.fields & ~g_view.fields;
     if (t.fields & HUD_SPEED) {
         int reset = (added & HUD_SPEED) || t.speed_unit != g_view.speed_unit;
@@ -2301,17 +2310,21 @@ static void update_tapes(telemetry t, uint64_t now) {
         if ((added & HUD_HDG) || t.hdg != g_view.hdg) scalar_push(&g_tt[TAPE_HDG], t.hdg, now);
     }
     g_view = t;
+    pthread_mutex_unlock(&g_ai_mu);
 }
 
-static void tape_clock_worker(uint64_t period_us, uint64_t t_us) {
+static void tape_clock_shared(uint64_t period_us, uint64_t t_us) {
+    pthread_mutex_lock(&g_ai_mu);
     for (int i = 0; i < TAPE_COUNT; i++)
         if (i != TAPE_ALT && g_tt[i].in.valid) scalar_clock(&g_tt[i], period_us, t_us);
+    pthread_mutex_unlock(&g_ai_mu);
 }
 
 /* Fill the smoothed readouts for one render instant. Raw validity/units come from the OSD
  * parser; the values themselves come from the interpolated + filtered tracks. */
-static void tape_at_worker(uint64_t period_us, uint64_t t_us, tape_view *tv) {
+static void tape_at_shared(uint64_t period_us, uint64_t t_us, tape_view *tv) {
     memset(tv, 0, sizeof *tv);
+    pthread_mutex_lock(&g_ai_mu);
     telemetry t = g_view;
     int sv = t.fields & HUD_SPEED, av = t.fields & HUD_ALT, hv = t.fields & HUD_HDG;
     int sval = t.speed, su = t.speed_unit, hval = t.hdg;
@@ -2334,37 +2347,48 @@ static void tape_at_worker(uint64_t period_us, uint64_t t_us, tape_view *tv) {
         tv->hdg_ok = 1;
         tv->hdg = g_tt[TAPE_HDG].in.valid ? scalar_at(&g_tt[TAPE_HDG], period_us, t_us) : (float)hval;
     }
+    pthread_mutex_unlock(&g_ai_mu);
 }
 
-static void att_push_worker(float pitch, float roll, uint64_t t_us) {
+static void att_push_shared(float pitch, float roll, uint64_t t_us) {
+    pthread_mutex_lock(&g_ai_mu);
     attitude_push(&g_ai, pitch, roll, t_us);
+    pthread_mutex_unlock(&g_ai_mu);
 }
-static void att_reset_worker(void) {
+static void att_reset_shared(void) {
+    pthread_mutex_lock(&g_ai_mu);
     g_ai.valid = 0;
     attitude_smooth_reset(&g_as);
+    pthread_mutex_unlock(&g_ai_mu);
 }
-static void att_clock_worker(uint64_t period_us, uint64_t t_us) {
+static void att_clock_shared(uint64_t period_us, uint64_t t_us) {
+    pthread_mutex_lock(&g_ai_mu);
     if (g_ai.valid) attitude_clock(&g_ai, &g_as, period_us, t_us);
+    pthread_mutex_unlock(&g_ai_mu);
 }
-static int att_at_worker(uint64_t period_us, uint64_t t_us, float *pitch, float *roll) {
+static int att_at_shared(uint64_t period_us, uint64_t t_us, float *pitch, float *roll) {
     int ok = 0;
+    pthread_mutex_lock(&g_ai_mu);
     if (g_ai.valid) {
         attitude_at(&g_ai, &g_as, period_us, t_us, pitch, roll);
         ok = 1;
     }
+    pthread_mutex_unlock(&g_ai_mu);
     return ok;
 }
-static void att_debug_worker(uint64_t period_us, uint64_t t_us, float *pitch, float *roll,
+static void att_debug_shared(uint64_t period_us, uint64_t t_us, float *pitch, float *roll,
                              float *dp, float *dr) {
+    pthread_mutex_lock(&g_ai_mu);
     attitude_at(&g_ai, &g_as, period_us, t_us, pitch, roll);
     *dp = g_as.d_pitch;
     *dr = g_as.d_roll;
+    pthread_mutex_unlock(&g_ai_mu);
 }
 
 static int hud_render_current(uint32_t *px, float pitch, float roll, uint64_t period_us, uint64_t t_us,
                                uint64_t *clear_bits) {
     tape_view tv;
-    tape_at_worker(period_us, t_us, &tv);
+    tape_at_shared(period_us, t_us, &tv);
     int src = g_worker_source;
     int angle = src == SRC_AIRCRAFT ? __atomic_load_n(&g_angle, __ATOMIC_RELAXED) : 0;
     int gauges = __atomic_load_n(&g_gauges, __ATOMIC_RELAXED);
@@ -2419,6 +2443,187 @@ static void hud_thread_priority(const char *role, int hud) {
            "OTHER", target.sched_priority, target_nice);
 }
 
+/* Rendering is a startup setting. HAL interposition must stay pass-through
+ * until both explicit choices have been read from the platform config. */
+static int g_direct_requested;
+static int direct_requested(void) {
+    return __atomic_load_n(&g_direct_requested, __ATOMIC_ACQUIRE);
+}
+
+static int choose_direct(const char *mode, const char *accepted) {
+    return mode && accepted && !strcmp(mode, "Direct") && !strcmp(accepted, "1");
+}
+
+#include "gfx1_surface.h"
+
+static unsigned hud_divisor(uint64_t period_us) {
+    return period_us >= 9500 && period_us <= 10500 ? 2u : 1u;
+}
+
+/* Called after vsync. Round elapsed time to the nearest panel tick so a draw
+ * that already missed one sync does not incur an extra wait. */
+static int hud_due(uint64_t period_us, uint64_t last_start, uint64_t now) {
+    return hud_divisor(period_us) == 1 || !last_start ||
+           now - last_start >= period_us + period_us / 2;
+}
+static int hud_even_sync(unsigned seq) { return (seq & 1u) == 0; }
+
+/* Only this binding changes when a compatible platform service exists. */
+static const hud_surface_api *surface_provider(void) { return &local_gfx1; }
+
+typedef struct {
+    const hud_surface_api *display;
+    hud_surface *surface;
+    pthread_t thread;
+    uint64_t sample_us;
+    int stop, failed;
+} surface_session;
+
+static int surface_visible(surface_session *session, uint64_t now) {
+    uint64_t sample = __atomic_load_n(&session->sample_us, __ATOMIC_ACQUIRE);
+    uint64_t visible = __atomic_load_n(&g_visible_us, __ATOMIC_ACQUIRE);
+    return sample && visible && now - sample <= STALE_US && now - visible <= 150000u &&
+           !__atomic_load_n(&session->stop, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE);
+}
+
+/* At 100 Hz prepare the next image between even interrupts. With no IRQ
+ * counter, use elapsed time to avoid halving the rate again after a miss. */
+typedef struct { unsigned previous, repeats; int seen, fallback; uint64_t last; } surface_clock;
+static int surface_due(surface_clock *clock, hud_vsync tick, uint64_t period, uint64_t now) {
+    if (hud_divisor(period) == 1) {
+        *clock = (surface_clock){0};
+        return 1;
+    }
+    if (!tick.has_sequence) clock->fallback = 1;
+    if (!clock->fallback) {
+        if (clock->seen && tick.sequence == clock->previous) {
+            if (++clock->repeats < 3) return 0;
+            clock->fallback = 1;
+        } else {
+            clock->seen = 1;
+            clock->previous = tick.sequence;
+            clock->repeats = 0;
+            if (!hud_even_sync(tick.sequence)) return 0;
+        }
+    }
+    if (clock->fallback && !hud_due(period, clock->last, now)) return 0;
+    clock->last = now;
+    return 1;
+}
+
+static uint64_t surface_draw(uint64_t period, int *shown, uint64_t *draw) {
+    uint64_t start = now_us();
+    float pitch, roll;
+    if (!att_at_shared(period, start, &pitch, &roll)) return 0;
+    *shown = hud_render_current(g_frame, pitch, roll, period, start, g_frame_prev_bits);
+    *draw += now_us() - start;
+    return start;
+}
+
+static void *surface_render(void *arg) {
+    surface_session *session = arg;
+    const hud_surface_api *display = session->display;
+    hud_surface *surface = session->surface;
+    surface_clock clock = {0};
+    int priority = -1, active = 0, shown = 0, sync_errors = 0, errors = 0;
+    uint64_t prepared = 0, busy = 0, report = now_us(), draw = 0, submit = 0;
+    unsigned frames = 0;
+    while (!__atomic_load_n(&session->stop, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE)) {
+        int mode = hud_priority_mode();
+        if (priority != mode) {
+            hud_thread_priority("HUD surface", mode);
+            priority = mode;
+        }
+        if (!surface_visible(session, now_us())) {
+            __atomic_store_n(&g_presented, 0, __ATOMIC_RELEASE);
+            if (active && display->surface_present(surface, NULL)) break;
+            active = 0;
+            prepared = busy = 0;
+            report = now_us();
+            draw = submit = frames = 0;
+            clock = (surface_clock){0};
+            sleep_ms(10);
+            continue;
+        }
+        hud_vsync tick;
+        if (display->surface_wait_vsync(surface, &tick)) {
+            if (++sync_errors >= 8) break;
+            sleep_ms(10);
+            continue;
+        }
+        sync_errors = 0;
+        uint64_t now = now_us();
+        uint64_t period = __atomic_load_n(&g_panel_us, __ATOMIC_RELAXED);
+        if (!surface_visible(session, now)) continue;
+        if (!surface_due(&clock, tick, period, now)) continue;
+        int phased = hud_divisor(period) == 2 && !clock.fallback;
+        if (!phased || now - prepared > 5 * period) prepared = 0;
+        if (prepared || !phased) {
+            if (!prepared) prepared = surface_draw(period, &shown, &draw);
+            if (!prepared) continue;
+            hud_surface_frame f = { g_frame, g_frame_prev_bits, prepared };
+            prepared = 0;
+            uint64_t start = now_us();
+            if (!surface_visible(session, start)) continue;
+            active = 1;
+            int rc = display->surface_present(surface, &f);
+            uint64_t end = now_us();
+            if (rc) {
+                __atomic_store_n(&g_presented, 0, __ATOMIC_RELEASE);
+                if (!busy) busy = end;
+                if (end - busy > STALE_US || (rc != -EAGAIN && ++errors >= 8)) break;
+            } else {
+                busy = errors = 0;
+                submit += end - start;
+                frames++;
+                __atomic_store_n(&g_last_present_us, end, __ATOMIC_RELEASE);
+                __atomic_store_n(&g_presented, surface_visible(session, end) ? shown : 0, __ATOMIC_RELEASE);
+            }
+            if (end - report >= 1000000 && frames) {
+                TG_LOG(H, TG_DEBUG, "Direct %.1f Hz, draw %llu us, present %llu us",
+                       frames * 1e6 / (end - report), (unsigned long long)(draw / frames),
+                       (unsigned long long)(submit / frames));
+                frames = 0;
+                draw = submit = 0;
+                report = end;
+            }
+        }
+        if (phased) prepared = surface_draw(period, &shown, &draw);
+    }
+    __atomic_store_n(&g_presented, 0, __ATOMIC_RELEASE);
+    if (active) display->surface_present(surface, NULL);
+    __atomic_store_n(&session->failed, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void surface_close(surface_session *session) {
+    if (!session->surface) return;
+    __atomic_store_n(&session->stop, 1, __ATOMIC_RELEASE);
+    pthread_join(session->thread, NULL);
+    session->display->surface_release(session->surface);
+    session->surface = NULL;
+    overlay_end();
+}
+
+static int surface_open(surface_session *session, const hud_surface_api *display) {
+    /* Keep a transparent card so menu, lease and overlay ownership rules apply. */
+    if (overlay_begin()) return -1;
+    memset(g_frame, 0, (size_t)CARD_W * CARD_H * sizeof *g_frame);
+    memset(g_frame_prev_bits, 0, sizeof g_frame_prev_bits);
+    overlay_write(g_frame);
+    *session = (surface_session){ .display = display };
+    session->surface = display->surface_acquire((hud_surface_rect){CARD_X, CARD_Y, CARD_W, CARD_H});
+    if (session->surface) {
+        if (!pthread_create(&session->thread, NULL, surface_render, session)) return 0;
+        display->surface_release(session->surface);
+        session->surface = NULL;
+    }
+    overlay_end();
+    return -1;
+}
+
 /* ---- the worker: attitude source and renderer ------------------------------ */
 
 /* Worker-local counters. Publication measures the shared file, not panel scanout. */
@@ -2469,7 +2674,9 @@ static void run_session(int src) {
     long long last_due_ms = 0, last_detect_ms = 0, last_panel_ms = 0, last_vis_ms = 0;
     double panel_hz = 60.0, panel_logged = -1.0;
     uint64_t panel_us = 16667u;
-    int first = 1;
+    __atomic_store_n(&g_panel_us, panel_us, __ATOMIC_RELEASE);
+    int first = 1, try_direct = direct_requested();
+    surface_session session = {0};
     status_set(LADDER_WAITING);
     while (!__atomic_load_n(&g_stop, __ATOMIC_RELAXED)) {
         int mode = hud_priority_mode();
@@ -2487,7 +2694,7 @@ static void run_session(int src) {
                 tg_hub_close(fd);
                 fd = -1;
                 have = 0;
-                att_reset_worker();
+                att_reset_shared();
                 next_try = 0;
                 last_open = TG_HUB_OK;
             }
@@ -2505,14 +2712,14 @@ static void run_session(int src) {
                     raw_pitch = p;
                     raw_roll = r;
                     raw_valid = 1;
-                    att_push_worker(p, r, t_sample);
+                    att_push_shared(p, r, t_sample);
                 }
                 last_sample = t_sample;
                 have = 1;
                 if (now - last_debug >= 1000000) {
                     last_debug = now;
                     float dp, dr, fp, fr;
-                    att_debug_worker(panel_us, t_sample, &fp, &fr, &dp, &dr);
+                    att_debug_shared(panel_us, t_sample, &fp, &fr, &dp, &dr);
                     char spd_txt[24] = "-", alt_txt[24] = "-", hdg_txt[24] = "-";
                     if (sample.fields & HUD_SPEED) {
                         int spd_unit = sample.speed_unit;
@@ -2538,7 +2745,7 @@ static void run_session(int src) {
             } else {
                 have = 0;
                 raw_valid = 0;
-                att_reset_worker();
+                att_reset_shared();
                 status_set(LADDER_WAITING);
             }
         } else {
@@ -2585,7 +2792,7 @@ static void run_session(int src) {
                     fd = -1;
                     have = 0;
                     raw_valid = 0;
-                    att_reset_worker();
+                    att_reset_shared();
                     next_try = now_ms() + RETRY_MS;
                     status_set(LADDER_WAITING);
                 }
@@ -2596,14 +2803,15 @@ static void run_session(int src) {
                 tg_hub_imu_ypr(&m.u.imu, &yaw, &p, &r);
                 if (!isfinite(p) || !isfinite(r)) {
                     have = 0;
-                    att_reset_worker();
-                    overlay_end();
+                    att_reset_shared();
+                    if (session.surface) __atomic_store_n(&session.sample_us, 0, __ATOMIC_RELEASE);
+                    else overlay_end();
                     status_set(LADDER_WAITING);
                     continue;
                 }
                 if (__atomic_load_n(&g_flip_roll, __ATOMIC_RELAXED)) r = -r;
                 uint64_t t = now_us();
-                att_push_worker(p, r, t);
+                att_push_shared(p, r, t);
                 last_sample = t;
                 have = 1;
             } else if (got > 0 && m.hdr.type == TG_HUB_EVENT && m.hdr.topic == TG_HUB_TOPIC_IMU) {
@@ -2616,7 +2824,7 @@ static void run_session(int src) {
                 else if (m.hdr.status == TG_HUB_E_FAILED) status_set(LADDER_WAITING);
                 have = 0;
                 raw_valid = 0;
-                att_reset_worker();
+                att_reset_shared();
             }
         }
 
@@ -2629,12 +2837,29 @@ static void run_session(int src) {
             ++stats.samples;
         }
         if (!fresh) {
-            if (g_ov.map) overlay_end();
+            if (g_ov.map && !session.surface) overlay_end();
             if (have) status_set(LADDER_WAITING);
         }
-        report_overlay(&stats, feed_now);
-        att_clock_worker(panel_us, feed_now);
-        tape_clock_worker(panel_us, feed_now);
+        if (try_direct && fresh) {
+            try_direct = 0;
+            if (surface_open(&session, surface_provider()))
+                TG_LOG(H, TG_WARN, "Direct unavailable, using Platform");
+            else TG_LOG(H, TG_INFO, "Direct surface acquired");
+        }
+        if (session.surface && __atomic_load_n(&session.failed, __ATOMIC_ACQUIRE)) {
+            surface_close(&session);
+            TG_LOG(H, TG_WARN, "Direct failed, switching to Platform");
+            stats = (overlay_stats){ .start = now_us(), .cpu = worker_cpu_us() };
+            last_ui_frames = D->frames();
+        }
+        if (session.surface) {
+            __atomic_store_n(&session.sample_us, fresh ? last_sample : 0, __ATOMIC_RELEASE);
+            if (fresh) status_set(LADDER_DIRECT);
+        } else {
+            report_overlay(&stats, feed_now);
+            att_clock_shared(panel_us, feed_now);
+            tape_clock_shared(panel_us, feed_now);
+        }
 
         long long t = now_ms();
         if (t - last_panel_ms >= 2000) {
@@ -2645,6 +2870,7 @@ static void run_session(int src) {
                 panel_logged = hz;
                 panel_hz = hz;
                 panel_us = (uint64_t)(1000000.0 / panel_hz + 0.5);
+                __atomic_store_n(&g_panel_us, panel_us, __ATOMIC_RELEASE);
                 TG_LOG(H, TG_INFO, "panel clock: %.2f Hz, filter tick %llu us",
                        panel_hz, (unsigned long long)panel_us);
             }
@@ -2661,6 +2887,10 @@ static void run_session(int src) {
                 if (D->ui_post(ui_vis_poll, NULL) < 0)
                     __atomic_store_n(&g_vis_queued, 0, __ATOMIC_RELEASE);
             }
+        }
+        if (session.surface) {
+            if (src != SRC_HEAD) wait_input(sample.count);
+            continue;
         }
         unsigned long ui = D->frames();
         unsigned long delta = ui - last_ui_frames;
@@ -2682,10 +2912,11 @@ static void run_session(int src) {
         uint64_t render_us = now_us();
         if (render_us - last_sample <= STALE_US) {
             float pitch, roll;
-            if (!att_at_worker(panel_us, render_us, &pitch, &roll)) continue;
+            if (!att_at_shared(panel_us, render_us, &pitch, &roll)) continue;
             if (!g_ov.map) {
                 if (overlay_begin() == 0) {
-                    status_set(src == SRC_HEAD ? LADDER_ACTIVE_HEAD : LADDER_ACTIVE_AIRCRAFT);
+                    status_set(direct_requested() ? LADDER_FALLBACK :
+                               src == SRC_HEAD ? LADDER_ACTIVE_HEAD : LADDER_ACTIVE_AIRCRAFT);
                     logged_overlay = 0;
                     TG_LOG(H, TG_INFO, "overlay card %dx%d at %d,%d", CARD_W, CARD_H, CARD_X, CARD_Y);
                 } else {
@@ -2716,7 +2947,8 @@ static void run_session(int src) {
         }
     }
 
-    overlay_end();
+    if (session.surface) surface_close(&session);
+    else overlay_end();
     uint64_t stopped = __atomic_load_n(&g_stop_us, __ATOMIC_ACQUIRE);
     if (stopped) TG_LOG(H, TG_DEBUG, "overlay release after stop request: %llu us",
                         (unsigned long long)(now_us() - stopped));
@@ -3209,6 +3441,10 @@ __attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {
         snprintf(g_status_path, sizeof g_status_path, "%s/" TG_HOME_STATUS, run);
     for (int a = 1; a < 256; a++) g_recip_a[a] = (1u << 24) / (uint32_t)a;
     read_config();
+    char mode[32] = {0}, accepted[8] = {0};
+    int direct = H->cfg_get(NULL, "rendering", mode, sizeof mode) > 0 &&
+                 H->cfg_get(NULL, "direct_risk", accepted, sizeof accepted) > 0 &&
+                 choose_direct(mode, accepted);
     int tint = __atomic_load_n(&g_tint, __ATOMIC_RELAXED);
     TG_LOG(H, TG_INFO, "OSD colour: %s", TINTS[tint].name);
     D = H->service_get(TG_SERVICE_DISPLAY, TG_DISPLAY_VERSION);
@@ -3218,6 +3454,10 @@ __attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {
         status_set(LADDER_NO_DISPLAY);
         return 0;
     }
+    __atomic_store_n(&g_direct_requested, direct, __ATOMIC_RELEASE);
+    if (direct) TG_LOG(H, TG_WARN, "Direct GFX1 may be less stable and can stop dji_arhome");
+    else if (!strcmp(mode, "Direct")) TG_LOG(H, TG_WARN, "Direct risk not accepted, using Platform");
+    else TG_LOG(H, TG_INFO, "Rendering: Platform");
     /* the sticks, as DJI's own OSD stick gauge reads them */
     {
         typedef void *(*auto_fn)(const void *, const void *);

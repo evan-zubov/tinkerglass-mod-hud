@@ -13,7 +13,12 @@ See [review of v1.16.9](https://github.com/tinkerglass-org/tinkerglass-mods/issu
 - [ ] Measure release latency against 100 ms and verify the 50 ms initialization target with unresponsive core.hub and idle UI. Check actual SCHED_OTHER and nice values after switching HUD (0) ↔ DVR (+2).
 - [ ] Measure overlay consumption and UI presentation against the recorded ladder cadence. Compare with a matched direct-plane run before deciding on a platform API extension.
 
-## 1.16.14 — Measure and optimize overlay rendering (P1)
+## 1.16.14 — Verify rendering selection on Goggles 3
+
+- [ ] Verify the Direct warning, saved acknowledgement, Apply changes and reboot in the goggles and web app. Confirm that Platform and unconfirmed Direct leave the HAL table and DJI service untouched.
+- [ ] Exercise the local surface provider on hardware. Check visibility under menus, service ownership, failure recovery, return to Platform and 60/100 Hz pacing against actual panel and DVR output.
+
+## Measure and optimize overlay rendering (P1)
 
 - [ ] Profile rendering, buffer copies and core.display composition separately. Check whether dirty regions reduce downstream copying.
 - [ ] Check for per-frame allocations and stale pixels after moving or hiding elements on hardware.
@@ -29,7 +34,7 @@ See [review of v1.16.9](https://github.com/tinkerglass-org/tinkerglass-mods/issu
 
 - [ ] Test on Goggles 3 with firmware 01.00.1600 and the target TinkerGlass build. Complete 10 cold starts, 20 HUD on/off cycles and 10 TinkerGlass stop/start cycles. Check startup health and dji_arhome state throughout.
 - [ ] Test upgrade, uninstall and reinstall. Verify Album, menus, proximity sensor, both physical displays, overlay contention and stock OSD recovery. Check the eyepieces directly even when screenshots look correct.
-- [ ] Update mod.json, menu help and README with actual output timing, CPU Priority behavior, hooks, compatibility limits and DVR trade-offs. Remove obsolete GFX1 and guaranteed refresh-rate claims.
+- [ ] Document measured output timing and DVR trade-offs for both modes after hardware validation.
 - [ ] Run host and layer tests, the target build and strict source and archive checks. Review the release diff and map each of the seven findings to a fix or documented rationale.
 - [ ] Decide whether stability and performance justify Beta. Follow AGENTS.md for versioning and rollback. Once authorized, publish the release and submit its exact archive for fresh maintainer review.
 

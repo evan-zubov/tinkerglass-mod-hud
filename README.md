@@ -96,15 +96,28 @@ within that interval. After three seconds without OSD writes the entire canvas e
 including in Head mode. An unavailable battery or throttle shows dashes unless a local
 RC throttle reading is available.
 
-### Overlay and CPU priority
+### Rendering and CPU priority
 
-The HUD uses the single shared `core.display` overlay. A worker renders into a reusable
+**Platform** (default) uses the single shared `core.display` overlay. A worker renders into a reusable
 960×1080 BGRA buffer, tracks 16-pixel blocks and premultiplies changed pixels on publication.
 ARM64 NEON accelerates spans and stroke coverage. The first frame is published when attitude
 arrives. Later updates follow the DJI UI frame counter, with a 250 ms retry if it stalls.
 The panel clock drives the filters. Display and recording cadence depend on DJI's compositor.
 
-The worker requests normal scheduling (SCHED_OTHER). HUD defaults to nice 0. DVR requests
+**Direct** is experimental and may be less stable. A display failure can leave both
+eyepieces black. With the aircraft grounded and motors off, select **Rendering → Direct**,
+enable **Accept instability risk**, select **Apply changes** and reboot. The acknowledgement
+is saved. Without it, Direct stays inactive. To revert, select **Platform**, apply and
+reboot. Verify both displays and menus before flying.
+
+Direct uses a separate rendering thread. It targets every second hardware VSync at
+100 Hz and each VSync at 60 Hz. If the interrupt counter is unavailable it uses elapsed
+time between syncs. A transparent core.display card gates visibility under menus and
+other UI owners. A failed acquisition or repeated presentation or sync errors cause
+fallback to Platform for the current worker session. A blocked HAL call or a crash
+can prevent recovery. Neither mode guarantees a particular panel or DVR cadence.
+
+Both HUD threads request normal scheduling (SCHED_OTHER). HUD defaults to nice 0. DVR requests
 nice +2 to yield more CPU time under load. Switching is live and a denied request is logged
 with the actual policy and priority. The mod leaves DJI encoder scheduling unchanged.
 
@@ -112,6 +125,7 @@ with the actual policy and priority. The mod leaves DJI encoder scheduling uncha
 
 Enable debug logging and compare the following lines over the same flight segment.
 
+- **Direct** reports successful submissions per second and mean drawing and presentation times.
 - **overlay Hz** reports distinct attitude timestamps observed by the worker, UI frame
   counter increments, renders and changed publications per second. Skipped counts additional
   UI ticks between worker observations during active rendering. Idle counts timer retries.
@@ -132,7 +146,8 @@ frames requires instrumentation in TinkerGlass.
 
 - The mod writes its runtime status and uses the platform overlay file and lock. When
   another mod owns the overlay, the HUD retries without removing the owner's file.
-  On disable or stale attitude the worker releases its card.
+  Platform releases the card on stale attitude. Direct hides its plane and keeps the
+  transparent gate until the worker stops. Disabling HUD requests release in either mode.
 - Hide OSD Sources filters outgoing DisplayPort writes only for fields the HUD renders.
   A hidden card or a visibility confirmation older than 150 ms stops suppression.
   Previously blanked fields return when the flight controller sends them again.
@@ -141,14 +156,36 @@ frames requires instrumentation in TinkerGlass.
   libc functions, so the build keeps FORTIFY enabled.
 - Head mode subscribes to the IMU through core.hub. Aircraft mode uses the FC OSD.
 
-### Upgrading from a direct-plane build
+### What Direct changes
 
-With the aircraft grounded and motors off, reboot the goggles after upgrading. Earlier
-versions could leave dji_arhome stopped for the current session. This version ignores
-a stale gfx1.owned marker and never changes DJI service properties. A normal reboot
-lets DJI initialize its own services. Check both eyepieces, menus, Album and FC OSD
-before flight. If the stock display remains abnormal, disable the mod and restore
-stock operation before further testing.
+The preload exports hooks for `duss_hal_initialize` and `duss_hal_device_open`.
+In Platform mode they forward calls unchanged. Direct can add the ION allocator
+to the HAL device table at process startup. On first valid telemetry it requests
+GFX1 (plane 6) and may stop `dji_arhome` via `dji.arhome_service`. Three ION buffers
+are retained for the process lifetime. An ownership marker records a service stop.
+Restarting the service in a live session can reorder DJI layers, so disabling the HUD
+or falling back after a successful acquisition releases the plane but can leave
+the service stopped until process exit or reboot. Platform ignores legacy markers.
+After changing modes or upgrading, reboot and check both eyepieces, Album, menus
+and FC OSD on the ground. If anything is abnormal, restore stock operation.
+
+### Local surface API
+
+[`hud_surface.h`](hud_surface.h) is a private prototype. The installed SDK has no
+such service. The local provider in [`gfx1_surface.h`](gfx1_surface.h) owns the HAL,
+buffers, callbacks and service lifecycle. The HUD keeps policy, telemetry and pacing.
+
+| Operation | Contract |
+|---|---|
+| `surface_acquire(rect)` | Acquire one exclusive lease for the 960 × 1080 HUD card. Failure returns NULL. |
+| `surface_wait_vsync(surface, tick)` | Wait for sync and return the hardware sequence when available. |
+| `surface_present(surface, frame)` | Borrow pixels and row masks until return. NULL hides. Backpressure returns -EAGAIN. |
+| `surface_release(surface)` | Release the lease once after joining the renderer. |
+
+For a platform port, replace the local provider include and `surface_provider()`
+with an adapter to a versioned SDK service. Remove the local hooks and service
+handling. Keep the overlay gate until the platform supplies visibility and arbitration.
+The current adapter assumes a single producer and tightly packed straight-alpha pixels.
 
 ## Requirements
 
@@ -161,7 +198,9 @@ stock operation before further testing.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `enabled` | bool | `true` | Show the HUD. |
-| `priority` | enum | `HUD` | CPU Priority. Use `HUD` for nice 0 or `DVR` for nice +2 on the overlay worker. |
+| `rendering` | enum | `Platform` | Platform or Direct. Apply and reboot. |
+| `direct_risk` | bool | `false` | Saved acknowledgement shown when Direct is selected. |
+| `priority` | enum | `HUD` | CPU Priority. Use `HUD` for nice 0 or `DVR` for nice +2 on the HUD worker and Direct renderer. |
 | `hide_sources` | bool | `true` | Hide the FC's own pitch, roll, throttle, heading, altitude and speed OSD elements so only the HUD shows them; battery voltage stays visible. |
 | `color` | enum | `white` | Flight-OSD and HUD tint: `green` (`#38FF7A`), `orange` (`#FF9A28`), `white`. |
 | `source` | enum | `Aircraft` | `Aircraft` = FC OSD pitch/roll; `Head` = goggles IMU. |
@@ -212,6 +251,8 @@ mod.json                              # schema 3 standalone manifest
 contract.json                         # mod-specific constants
 gen/tg_evan_zubov_hud_contract.h      # generated from contract.json
 pitch_ladder.c                        # preload library source
+hud_surface.h                         # private surface API
+gfx1_surface.h                        # local Goggles 3 provider
 tint_ew.h                             # self-contained EW LZW stream codec for OSD tinting
 tint_elf.h                            # loaded-ELF symbol byte length for font atlas streams
 .github/workflows/ci.yml              # tinkerglass reusable mod-build / mod-release CI
